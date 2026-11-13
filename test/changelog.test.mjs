@@ -1,0 +1,13 @@
+import assert from 'assert';
+import fs from 'fs';
+import { CHANGELOG, compareVersions, entriesSince } from '../src/changelog.js';
+const pkg = JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url)));
+assert.equal(CHANGELOG[0].version, pkg.version, 'Add a changelog entry for the version in package.json');
+assert.ok(compareVersions('1.10.0', '1.9.0') > 0 && compareVersions('1.0.0', '1.0.0') === 0 && compareVersions('0.9.9', '1.0.0') < 0);
+for (let i = 1; i < CHANGELOG.length; i++) assert.ok(compareVersions(CHANGELOG[i - 1].version, CHANGELOG[i].version) > 0, 'newest first');
+const log = [{ version: '1.2.0' }, { version: '1.1.0' }, { version: '1.0.0' }];
+assert.deepEqual(entriesSince('1.0.0', '1.2.0', log).map((e) => e.version), ['1.2.0', '1.1.0']);
+assert.deepEqual(entriesSince('1.2.0', '1.2.0', log), []);
+assert.deepEqual(entriesSince('1.0.0', '1.1.0', log).map((e) => e.version), ['1.1.0']);
+for (const e of CHANGELOG) assert.ok(e.items.length && /^\d{4}-\d\d-\d\d$/.test(e.date));
+console.log('changelog tests passed');

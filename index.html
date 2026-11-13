@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta http-equiv="Content-Security-Policy"
+      content="default-src 'self' app:; script-src 'self' app: 'wasm-unsafe-eval' 'sha256-WJvt5mQa8CQyObObG5jcjRuhvCfsP9AIexyEhGp0f54='; style-src 'self' app: 'unsafe-inline'; img-src 'self' app: data: blob:; connect-src 'self' app: blob:; font-src 'self' app: data:; object-src 'none'" />
+    <title>Novelty Editor</title>
+    <link rel="icon" href="/assets/icon.png" />
+    <link rel="stylesheet" href="/style.css" />
+    <script src="/src/theme-boot.js"></script>
+    <script type="importmap">
+      {
+        "imports": {
+          "three": "/node_modules/three/build/three.module.js",
+          "three/addons/": "/vendor/three-addons/",
+          "manifold-3d": "/node_modules/manifold-3d/manifold.js",
+          "opentype.js": "/node_modules/opentype.js/dist/opentype.mjs",
+          "fflate": "/node_modules/fflate/esm/browser.js"
+        }
+      }
+    </script>
+  </head>
+  <body>
+    <header id="topbar">
+      <div class="brand"><span class="logo">N</span> Novelty Editor <span class="ver" id="version"></span></div>
+      <input id="project-name" value="My design" spellcheck="false" aria-label="Design name" title="Name of your design (also used as the file name)" />
+      <div class="group">
+        <button id="btn-new" title="Start a new, empty design">New</button>
+        <button id="btn-open" title="Open a saved design (Ctrl/Cmd+O)">Open</button>
+        <button id="btn-save" title="Save your design so you can keep working later (Ctrl/Cmd+S)">Save</button>
+      </div>
+      <div class="group">
+        <button id="btn-undo" title="Undo (Ctrl/Cmd+Z)">&#x21B6; Undo</button>
+        <button id="btn-redo" title="Redo (Ctrl/Cmd+Shift+Z)">&#x21B7; Redo</button>
+      </div>
+      <div class="spacer"></div>
+      <label class="select-label" title="Your printer's build plate size. The editor warns you if the design is too big.">
+        Printer bed
+        <select id="plate"></select>
+      </label>
+      <label class="select-label" title="Shapes jump in steps of this size when you move them">
+        Snap
+        <select id="snap"></select>
+      </label>
+      <button id="btn-settings" title="Settings: dark mode and updates (Ctrl/Cmd+,)" aria-label="Settings">&#x2699;</button>
+      <button id="btn-help" title="How to use Novelty Editor">? Help</button>
+      <button id="btn-export" class="primary" title="Save your design as a file for your slicer or other programs (Ctrl/Cmd+E)">Export…</button>
+    </header>
+
+    <main>
+      <aside id="shapes">
+        <h2>Add a shape</h2>
+        <div id="shape-grid"></div>
+        <h2>Import a model</h2>
+        <button id="btn-import" class="template-btn" title="Bring in a 3D file you already have">Import a file…<small>STL, OBJ or 3MF. You can also drop a file onto the window.</small></button>
+        <h2 style="margin-top:22px">Start from an example</h2>
+        <div id="template-list"></div>
+      </aside>
+
+      <section id="viewport">
+        <canvas id="canvas"></canvas>
+        <div id="mode-bar" role="toolbar" aria-label="What dragging does">
+          <button data-mode="move" class="active" title="Move (1)">Move</button>
+          <button data-mode="scale" title="Resize (2)">Resize</button>
+          <button data-mode="rotate" title="Rotate (3)">Rotate</button>
+        </div>
+        <div id="view-bar" role="toolbar" aria-label="Camera">
+          <button data-view="home" title="Default view">Home</button>
+          <button data-view="top" title="Look from above">Top</button>
+          <button data-view="front" title="Look from the front">Front</button>
+          <button data-view="fit" title="Zoom to fit everything (F)">Fit</button>
+        </div>
+        <div id="empty-hint">
+          <div class="big">Your build plate is empty</div>
+          <div>Click a shape on the left to add it, or start from an example.</div>
+        </div>
+        <div id="toast" role="status"></div>
+      </section>
+
+      <aside id="inspector"><div id="inspector-body"></div></aside>
+    </main>
+
+    <footer id="status">
+      <div id="hint"></div>
+      <div id="model-info"></div>
+    </footer>
+
+    <div id="welcome" class="overlay" hidden>
+      <div class="card">
+        <h1>Welcome to Novelty Editor</h1>
+        <p class="lead">Design things you can 3D print, with a handful of simple building blocks. <span id="about-version" class="about"></span></p>
+        <ol class="steps">
+          <li><b>Add</b> shapes from the left. Click one and it appears on the plate.</li>
+          <li><b>Shape them</b>: drag to move, or use Resize and Rotate. Type exact sizes on the right (millimetres).</li>
+          <li><b>Cut with holes</b>: switch a shape to <i>Hole</i> and it carves away whatever it overlaps. That is how you make cups, rings and keychain loops.</li>
+          <li><b>Export</b> a 3MF or STL file and open it in your slicer.</li>
+        </ol>
+        <div class="tips">
+          <b>Camera:</b> drag empty space to look around &middot; scroll to zoom &middot; right-drag to slide the view.<br />
+          <b>Select several:</b> hold Shift and click. Then <i>Combine</i> to merge them into one piece.
+        </div>
+        <div class="row">
+          <button id="welcome-blank" class="primary">Start with an empty plate</button>
+          <button id="welcome-key">Try the keychain example</button>
+          <button id="welcome-cup">Try the pencil cup example</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="export-dialog" class="overlay" hidden>
+      <div class="card">
+        <h1>Export your design</h1>
+        <p class="lead">Pick the file type you need.</p>
+        <div class="formats">
+          <button data-format="3mf" class="format-card"><b>3MF</b><span class="tag">Recommended for printing</span><small>The modern slicer format (Bambu Studio, PrusaSlicer, Cura). Small files, sizes kept in millimetres.</small></button>
+          <button data-format="stl" class="format-card"><b>STL</b><span class="tag">Works everywhere</span><small>The classic 3D printing file. Every slicer can open it.</small></button>
+          <button data-format="obj" class="format-card"><b>OBJ</b><span class="tag">For other 3D programs</span><small>Open your design in Blender and other 3D software. Not for printing directly.</small></button>
+          <button data-format="glb" class="format-card"><b>GLB</b><span class="tag">For websites and previews</span><small>A web-ready 3D file with your colours. Great for shop product pages and AR.</small></button>
+        </div>
+        <div class="row" style="margin-top:16px"><button id="export-cancel">Cancel</button></div>
+      </div>
+    </div>
+
+    <div id="settings-dialog" class="overlay" hidden>
+      <div class="card">
+        <h1>Settings</h1>
+        <div class="setting">
+          <h3>Appearance</h3>
+          <div class="seg" id="theme-seg" role="group" aria-label="Appearance">
+            <button data-theme-choice="light">Light</button>
+            <button data-theme-choice="dark">Dark</button>
+            <button data-theme-choice="system">Match my computer</button>
+          </div>
+        </div>
+        <div class="setting">
+          <h3>Updates</h3>
+          <label class="check"><input type="checkbox" id="auto-update" /> Keep Novelty Editor up to date automatically</label>
+          <p id="update-status"></p>
+          <div id="update-bar" hidden><i></i></div>
+          <div class="row" style="margin-top:8px">
+            <button id="btn-check-update">Check for updates</button>
+            <button id="btn-update-action" class="primary" hidden></button>
+          </div>
+        </div>
+        <div class="setting">
+          <h3>About</h3>
+          <p id="settings-version"></p>
+          <button id="btn-whatsnew">What&#39;s new in this version</button>
+        </div>
+        <div class="row"><button id="settings-done" class="primary">Done</button></div>
+      </div>
+    </div>
+
+    <div id="whatsnew-dialog" class="overlay" hidden>
+      <div class="card">
+        <h1 id="whatsnew-title">What&#39;s new</h1>
+        <div id="whatsnew-body" class="changelog"></div>
+        <div class="row"><button id="whatsnew-done" class="primary">Got it</button></div>
+      </div>
+    </div>
+
+    <div id="update-banner" hidden>
+      <span id="update-banner-text"></span>
+      <button id="update-banner-action" class="primary"></button>
+      <button id="update-banner-later">Later</button>
+    </div>
+
+    <script type="module" src="/src/app.js"></script>
+  </body>
+</html>
