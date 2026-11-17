@@ -2,6 +2,20 @@
 // The newest entry's version must match package.json (npm test checks this).
 export const CHANGELOG = [
   {
+    version: '1.1.0',
+    date: '2026-11-16',
+    title: 'Novelty Editor 1.1: printing help and easier editing',
+    items: [
+      { title: 'Print check', text: 'One click checks for thin walls, overhangs, tiny stray pieces and parts floating or off the bed. It also guesses the plastic weight and print time, and can mark problem spots right on your model.' },
+      { title: 'Lay flat', text: 'Turns a shape onto its flattest side so it prints without supports.' },
+      { title: 'Chamfer and fillet', text: 'Bevel or round the edges of boxes, cylinders and hexagons. Pick the size and which edges.' },
+      { title: 'Image to relief', text: 'Turn a logo, drawing or silhouette (PNG, JPG, SVG) into a raised shape for tags and signs.' },
+      { title: 'Line up, space out and copy', text: 'Align shapes, space them evenly, and make copies in a row or grid. Flip (mirror) any shape.' },
+      { title: 'Lock, hide and a shapes list', text: 'Lock a shape so it cannot be moved by accident, or hide it. The new Your shapes list makes it easy to pick one.' },
+      { title: 'Measure', text: 'Click two points on your model to see the distance between them.' },
+    ],
+  },
+  {
     version: '1.0.0',
     date: '2026-11-12',
     title: 'Novelty Editor 1.0',

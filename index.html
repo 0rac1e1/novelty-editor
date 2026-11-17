@@ -35,15 +35,16 @@
       </div>
       <div class="spacer"></div>
       <label class="select-label" title="Your printer's build plate size. The editor warns you if the design is too big.">
-        Printer bed
+        <span class="lbl">Printer bed</span>
         <select id="plate"></select>
       </label>
       <label class="select-label" title="Shapes jump in steps of this size when you move them">
-        Snap
+        <span class="lbl">Snap</span>
         <select id="snap"></select>
       </label>
       <button id="btn-settings" title="Settings: dark mode and updates (Ctrl/Cmd+,)" aria-label="Settings">&#x2699;</button>
       <button id="btn-help" title="How to use Novelty Editor">? Help</button>
+      <button id="btn-check" title="Check your design for printing problems and see how much plastic and time it needs">Print check</button>
       <button id="btn-export" class="primary" title="Save your design as a file for your slicer or other programs (Ctrl/Cmd+E)">Export…</button>
     </header>
 
@@ -53,6 +54,9 @@
         <div id="shape-grid"></div>
         <h2>Import a model</h2>
         <button id="btn-import" class="template-btn" title="Bring in a 3D file you already have">Import a file…<small>STL, OBJ or 3MF. You can also drop a file onto the window.</small></button>
+        <button id="btn-relief" class="template-btn" title="Turn a picture or logo into a raised 3D shape">Image to relief…<small>Turn a logo or drawing (PNG, JPG, SVG) into a raised shape.</small></button>
+        <h2 style="margin-top:22px">Your shapes</h2>
+        <div id="object-list"></div>
         <h2 style="margin-top:22px">Start from an example</h2>
         <div id="template-list"></div>
       </aside>
@@ -63,6 +67,7 @@
           <button data-mode="move" class="active" title="Move (1)">Move</button>
           <button data-mode="scale" title="Resize (2)">Resize</button>
           <button data-mode="rotate" title="Rotate (3)">Rotate</button>
+          <button data-mode="measure" title="Measure the distance between two points (4)">Measure</button>
         </div>
         <div id="view-bar" role="toolbar" aria-label="Camera">
           <button data-view="home" title="Default view">Home</button>
@@ -74,6 +79,8 @@
           <div class="big">Your build plate is empty</div>
           <div>Click a shape on the left to add it, or start from an example.</div>
         </div>
+        <div id="measure-label" hidden></div>
+        <div id="overlay-banner" hidden><span id="overlay-text"></span> <button id="overlay-clear">Clear</button></div>
         <div id="toast" role="status"></div>
       </section>
 
@@ -121,6 +128,28 @@
       </div>
     </div>
 
+    <div id="check-dialog" class="overlay" hidden>
+      <div class="card">
+        <h1>Print check</h1>
+        <div id="check-body"></div>
+        <div class="row" style="margin-top:14px">
+          <button id="check-show">Show problems on my model</button>
+          <button id="check-done" class="primary">Done</button>
+        </div>
+      </div>
+    </div>
+
+    <div id="copies-dialog" class="overlay" hidden>
+      <div class="card" style="width:min(420px,92vw)">
+        <h1>Make copies</h1>
+        <p class="lead">Copies are laid out in a row or grid, starting from the selected shapes.</p>
+        <div class="field"><label>How many across (left to right)</label><input type="number" id="copies-across" min="1" max="20" value="3"></div>
+        <div class="field"><label>How many back (front to back)</label><input type="number" id="copies-back" min="1" max="20" value="1"></div>
+        <div class="field"><label>Space between (mm)</label><input type="number" id="copies-gap" min="0" step="1" value="5"></div>
+        <div class="row" style="margin-top:14px"><button id="copies-cancel">Cancel</button><button id="copies-ok" class="primary">Make copies</button></div>
+      </div>
+    </div>
+
     <div id="settings-dialog" class="overlay" hidden>
       <div class="card">
         <h1>Settings</h1>
@@ -130,6 +159,15 @@
             <button data-theme-choice="light">Light</button>
             <button data-theme-choice="dark">Dark</button>
             <button data-theme-choice="system">Match my computer</button>
+          </div>
+        </div>
+        <div class="setting">
+          <h3>Printing</h3>
+          <p>Used for the weight and time guess in Print check.</p>
+          <div class="row">
+            <label>Plastic <select id="set-material"></select></label>
+            <label>Fill % <input type="number" id="set-infill" min="0" max="100" step="5" style="width:70px"></label>
+            <label>Thinnest wall (mm) <input type="number" id="set-minwall" min="0.2" max="5" step="0.1" style="width:70px"></label>
           </div>
         </div>
         <div class="setting">

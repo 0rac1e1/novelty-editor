@@ -40,7 +40,7 @@ function createWindow() {
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
-    minWidth: 980,
+    minWidth: 1240,
     minHeight: 640,
     title: 'Novelty Editor',
     icon: path.join(__dirname, 'assets', 'icon.png'),

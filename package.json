@@ -1,12 +1,12 @@
 {
   "name": "novelty-editor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "A beginner-friendly 3D modeling app for 3D printing hobbyists",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "web": "node serve.js",
-    "test": "node test/geometry.test.mjs && node test/formats.test.mjs && node test/updater.test.mjs && node test/changelog.test.mjs",
+    "test": "node test/geometry.test.mjs && node test/formats.test.mjs && node test/edges.test.mjs && node test/layout.test.mjs && node test/analysis.test.mjs && node test/relief.test.mjs && node test/updater.test.mjs && node test/changelog.test.mjs",
     "pack": "electron-builder --dir",
     "dist": "electron-builder"
   },
@@ -147,7 +147,8 @@
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true
+      "allowToChangeInstallationDirectory": true,
+      "artifactName": "Novelty-Editor-Setup.${ext}"
     },
     "mac": {
       "target": [

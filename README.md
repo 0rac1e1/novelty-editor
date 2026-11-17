@@ -24,7 +24,10 @@ Run the automated tests: `npm test`
 3. Switch a shape to **Hole** and it carves away whatever it overlaps (shown live). Cups, rings, keychain loops.
 4. **Combine** merges the selected shapes into one piece.
 5. **Import** an STL, OBJ or 3MF (button on the left, or drop a file on the window) to modify an existing model.
-6. **Export** as 3MF or STL for printing, OBJ for other 3D programs, or GLB (with colours) for websites and previews.
+6. **Print check** (top bar) looks for thin walls, overhangs, tiny pieces and parts off the bed, and guesses plastic weight and print time (set the plastic and fill in Settings). **Lay flat** turns a shape onto its flattest side.
+7. **Line up** shapes, space them evenly, make **copies** in a row or grid, **flip** them, **lock** or **hide** them, and **measure** between two points (`4`).
+   **Chamfer / fillet** bevel or round box, cylinder and hexagon edges. **Image to relief** turns a PNG, JPG or SVG into a raised shape.
+8. **Export** as 3MF or STL for printing, OBJ for other 3D programs, or GLB (with colours) for websites and previews.
    Before a print export, the editor warns you if a part floats above the plate or sticks out past your printer bed.
 
 Two examples are built in (name keychain, pencil cup). Everything is in millimetres, Z is up, and the plate centre is (0, 0).
@@ -42,7 +45,7 @@ Imported models must be "watertight" (no gaps in the surface). If one is not, th
 in your slicer first. Inside-out models are flipped back automatically.
 
 ### Shortcuts
-`1` `2` `3` Move / Resize / Rotate  ·  `Del` delete  ·  `Ctrl/Cmd+Z` undo  ·  `Ctrl/Cmd+Shift+Z` redo  ·
+`1` `2` `3` `4` Move / Resize / Rotate / Measure  ·  `Del` delete  ·  `Ctrl/Cmd+Z` undo  ·  `Ctrl/Cmd+Shift+Z` redo  ·
 `Ctrl/Cmd+D` duplicate  ·  `Ctrl/Cmd+A` select all  ·  `Ctrl/Cmd+S` save  ·  `Ctrl/Cmd+O` open  ·  `Ctrl/Cmd+E` export  ·  `Ctrl/Cmd+,` settings  ·
 arrow keys nudge (Shift = x10), `PageUp/PageDown` raise/lower  ·  `F` zoom to fit
 
@@ -57,7 +60,11 @@ git tag v1.0.0
 git push --tags
 ```
 
-The workflow in `.github/workflows/release.yml` builds Windows, Mac and Linux installers and attaches them to a GitHub Release.
+The workflow in `.github/workflows/release.yml` builds the Windows installer and attaches it to a GitHub Release. The file is always called `Novelty-Editor-Setup.exe`, so this link never changes:
+
+`https://github.com/<owner>/<repo>/releases/latest/download/Novelty-Editor-Setup.exe`
+
+Mac and Linux builds still work locally (`npm run dist` on that system) but are not built on GitHub. To add them, copy a matrix entry in the workflow.
 It refuses to build if the tag (`v1.0.0`) does not match the version in `package.json`.
 
 ## Settings, dark mode and updates
@@ -96,7 +103,8 @@ warning the first time. Signing needs a paid certificate (Apple Developer accoun
 | `main.js`, `preload.js` | Electron window, Save / Open dialogs |
 | `index.html`, `style.css` | Page and look |
 | `src/app.js` | 3D view, tools, panels, undo, save/import/export |
-| `src/geometry.js` | Shapes, holes, combine, STL export (uses the Manifold library) |
+| `src/geometry.js` | Shapes, holes, chamfer/fillet, combine, STL export (uses the Manifold library) |
+| `src/layout.js`, `src/analysis.js`, `src/relief.js` | Align/copies maths, print checks and estimates, picture tracing |
 | `src/formats.js` | Readers and writers for STL, OBJ, 3MF, GLB |
 | `src/text.js` | Turns text into printable outlines using a real font |
 | `src/templates.js` | Shape defaults and the example designs |
@@ -104,7 +112,7 @@ warning the first time. Signing needs a paid certificate (Apple Developer accoun
 | `test/` | Automated checks of the geometry and file formats |
 
 ## Ideas for later
-Mirror / align tools, rounded top edges (fillet), more shapes and examples, code signing, auto-update, 3MF colours.
+More shapes and examples, code signing for Mac, 3MF colours, support-free print orientation suggestions.
 
 ## Licences
 Built on three.js (MIT), Manifold (Apache-2.0), opentype.js (MIT), fflate (MIT), Electron (MIT). Bundled fonts are

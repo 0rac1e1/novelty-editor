@@ -2,6 +2,8 @@
 // Pure functions on top of the Manifold library. No DOM, no Three.js, so it can be tested in Node.
 // Coordinates: millimetres, Z is up (like a 3D printer). The build plate is the XY plane at z = 0.
 
+import { reliefRings } from './relief.js';
+
 export const SEGMENTS = 48;
 
 /** Apply fn to manifold m, free m, return the result (keeps WASM memory tidy). */
@@ -11,6 +13,118 @@ function next(m, fn) {
   return r;
 }
 
+
+// ---------------------------------------------------------------------------------------------
+// Chamfer (angled) and fillet (rounded) edges
+// ---------------------------------------------------------------------------------------------
+export const EDGE_SHAPES = ['box', 'cylinder', 'hexagon'];
+export const EDGE_WHICH_BOX = ['all', 'top', 'bottom', 'topbottom', 'vertical'];
+export const EDGE_WHICH_ROUND = ['top', 'bottom', 'topbottom'];
+export const FILLET_STEPS = 8;
+
+/** Flat outline of the shape, as unit coordinates that get scaled by the size. */
+function outline(type) {
+  if (type === 'box') return [[-0.5, -0.5], [0.5, -0.5], [0.5, 0.5], [-0.5, 0.5]];
+  const n = type === 'hexagon' ? 6 : SEGMENTS;
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    pts.push([0.5 * Math.cos(a), 0.5 * Math.sin(a) * (type === 'hexagon' ? 1 / 0.8660254 : 1)]);
+  }
+  return pts;
+}
+
+/** How far in (inset) and how far down from the face (drop) each step of an edge treatment is. */
+function edgeProfile(style, size) {
+  if (style === 'chamfer') return [{ drop: 0, inset: size }, { drop: size, inset: 0 }];
+  const out = [];
+  for (let k = 0; k <= FILLET_STEPS; k++) {
+    const th = (k / FILLET_STEPS) * (Math.PI / 2);
+    out.push({ drop: size * (1 - Math.cos(th)), inset: size * (1 - Math.sin(th)) });
+  }
+  return out;
+}
+
+/** The most an edge treatment may be, so it never eats the whole shape. */
+export function maxEdgeSize(o) {
+  const [sx, sy, sz] = o.size;
+  const which = o.edgeWhich || 'all';
+  const flat = Math.min(sx, sy) / 2 - 0.01;
+  if (o.type === 'box' && (which === 'all')) return Math.max(0.1, Math.min(flat, sz / 2 - 0.01));
+  if (which === 'vertical') return Math.max(0.1, flat);
+  const tall = which === 'topbottom' || which === 'all' ? sz / 2 - 0.01 : sz - 0.01;
+  return Math.max(0.1, Math.min(flat, tall));
+}
+
+/** Build a box / cylinder / hexagon with chamfered or filleted edges. Returns null if no treatment applies. */
+function buildEdged(M, o, sx, sy, sz) {
+  const { Manifold } = M;
+  const style = o.edgeStyle;
+  if (style !== 'chamfer' && style !== 'fillet') return null;
+  if (!EDGE_SHAPES.includes(o.type)) return null;
+  let which = o.edgeWhich || 'all';
+  if (o.type !== 'box' && !EDGE_WHICH_ROUND.includes(which)) which = 'topbottom';
+  const c = Math.min(Math.max(0.05, o.edgeSize ?? 2), maxEdgeSize({ ...o, edgeWhich: which }));
+  const [hx, hy, hz] = [sx / 2, sy / 2, sz / 2];
+
+  if (o.type === 'box' && which === 'all') {
+    if (style === 'fillet') {
+      const balls = [];
+      for (const ix of [-1, 1]) for (const iy of [-1, 1]) for (const iz of [-1, 1])
+        balls.push(next(Manifold.sphere(c, 24), (m) => m.translate([ix * (hx - c), iy * (hy - c), iz * (hz - c)])));
+      const h = Manifold.hull(balls);
+      balls.forEach((b) => b.delete());
+      return h;
+    }
+    const pts = [];
+    // every face contributes four points: the face's own corners pulled in by c
+    for (const s of [-1, 1])
+      for (const a of [-1, 1])
+        for (const b of [-1, 1]) {
+          pts.push([s * hx, a * (hy - c), b * (hz - c)]);
+          pts.push([a * (hx - c), s * hy, b * (hz - c)]);
+          pts.push([a * (hx - c), b * (hy - c), s * hz]);
+        }
+    return Manifold.hull(pts);
+  }
+
+  if (o.type === 'box' && which === 'vertical') {
+    if (style === 'fillet') {
+      const posts = [];
+      for (const ix of [-1, 1]) for (const iy of [-1, 1])
+        posts.push(next(Manifold.cylinder(sz, c, c, 32, true), (m) => m.translate([ix * (hx - c), iy * (hy - c), 0])));
+      const h = Manifold.hull(posts);
+      posts.forEach((p) => p.delete());
+      return h;
+    }
+    const pts = [];
+    for (const z of [-hz, hz])
+      for (const a of [-1, 1])
+        for (const b of [-1, 1]) {
+          pts.push([a * hx, b * (hy - c), z]);
+          pts.push([a * (hx - c), b * hy, z]);
+        }
+    return Manifold.hull(pts);
+  }
+
+  // top and/or bottom edges: stack slightly smaller copies of the outline and wrap them in a hull
+  const base = outline(o.type).map(([x, y]) => [x * sx, y * sy]);
+  const ring = (inset, z) => {
+    const fx = Math.max(0.02, 1 - (2 * inset) / sx);
+    const fy = Math.max(0.02, 1 - (2 * inset) / sy);
+    return base.map(([x, y]) => [x * fx, y * fy, z]);
+  };
+  const prof = edgeProfile(style, c);
+  const pts = [];
+  const top = which === 'top' || which === 'topbottom' || which === 'all';
+  const bottom = which === 'bottom' || which === 'topbottom' || which === 'all';
+  if (top) for (const p of prof) pts.push(...ring(p.inset, hz - p.drop));
+  else pts.push(...ring(0, hz));
+  if (bottom) for (const p of prof) pts.push(...ring(p.inset, -hz + p.drop));
+  else pts.push(...ring(0, -hz));
+  return Manifold.hull(pts);
+}
+
 /**
  * Build the object's shape centred on the origin with its size applied (no rotation / position yet).
  * o: { type, size:[x,y,z], radius?, mesh?, baseSize?, text rings come from getRings(o) }
@@ -18,6 +132,10 @@ function next(m, fn) {
 export function buildLocal(M, o, getRings) {
   const { Manifold, CrossSection } = M;
   const [sx, sy, sz] = o.size.map((v) => Math.max(0.01, v));
+  if (o.edgeStyle && o.edgeStyle !== 'none') {
+    const edged = buildEdged(M, o, sx, sy, sz);
+    if (edged) return edged;
+  }
   switch (o.type) {
     case 'box':
       return Manifold.cube([sx, sy, sz], true);
@@ -99,6 +217,15 @@ export function buildLocal(M, o, getRings) {
       const u = Manifold.union(parts);
       parts.forEach((p) => p.delete());
       return u;
+    }
+    case 'relief': {
+      // a picture turned into a raised shape: dark parts (or light parts with invert) are extruded
+      const rings = o.img ? reliefRings(o.img, { width: sx, height: sy, threshold: o.threshold ?? 128, invert: !!o.invert }) : [];
+      if (!rings.length) return Manifold.cube([0.5, 0.5, sz], true);
+      const xs = CrossSection.ofPolygons(rings, 'EvenOdd');
+      const solid = Manifold.extrude(xs, sz);
+      xs.delete();
+      return next(solid, (m) => m.translate([0, 0, -sz / 2]));
     }
     case 'mesh': {
       const { Mesh } = M;
@@ -243,6 +370,21 @@ export function bakeToObjects(manifold, base) {
     part.delete();
   }
   return out;
+}
+
+/** Like bakeToObjects, but keeps everything as ONE mesh object (used by Mirror). */
+export function bakeOne(manifold, base) {
+  const { positions, indices } = toBuffers(manifold);
+  const bb = manifold.boundingBox();
+  const c = [0, 1, 2].map((i) => (bb.min[i] + bb.max[i]) / 2);
+  const size = [0, 1, 2].map((i) => Math.max(0.01, bb.max[i] - bb.min[i]));
+  const v = new Float32Array(positions.length);
+  for (let i = 0; i < positions.length; i += 3) {
+    v[i] = positions[i] - c[0];
+    v[i + 1] = positions[i + 1] - c[1];
+    v[i + 2] = positions[i + 2] - c[2];
+  }
+  return { ...base, type: 'mesh', pos: c, rot: [0, 0, 0], size: size.slice(), baseSize: size.slice(), mesh: { v, t: indices } };
 }
 
 /** Axis-aligned bounds [minX,minY,minZ,maxX,maxY,maxZ] of a Manifold. */

@@ -6,7 +6,13 @@ import { TransformControls } from 'three/addons/controls/TransformControls.js';
 import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
 import Module from 'manifold-3d';
 import * as opentype from 'opentype.js';
-import { buildLocal, buildWorld, buildResult, buildColoredParts, toBuffers, toSTL, bakeToObjects } from './geometry.js';
+import {
+  buildLocal, buildWorld, buildResult, buildColoredParts, toBuffers, toSTL, bakeToObjects, bakeOne,
+  EDGE_SHAPES, EDGE_WHICH_BOX, EDGE_WHICH_ROUND, maxEdgeSize,
+} from './geometry.js';
+import { alignDeltas, distributeDeltas, gridOffsets, gridExtent } from './layout.js';
+import { MATERIALS, meshStats, estimatePrint, formatDuration, findOverhangs, findThinWalls, bestFlatSide } from './analysis.js';
+import { toGray, MAX_SIDE, reliefRings } from './relief.js';
 import { parseModelFile, soupToManifold, writeOBJ, write3MF, writeGLB } from './formats.js';
 import { textToRings, FONTS } from './text.js';
 import { TEMPLATES, SHAPE_DEFAULTS } from './templates.js';
@@ -71,7 +77,12 @@ const state = {
 const selection = new Set();
 // Big imported / combined meshes live here, outside the undo history, so undo stays fast.
 const meshStore = new Map(); // meshKey -> { v: Float32Array, t: Uint32Array }
-const dropMesh = (k, v) => (k === 'mesh' ? undefined : v);
+let overlay = null; // red/orange problem marks from the print check
+let measurePts = [];
+let measureObj = null;
+let measureDown = null;
+const imageStore = new Map(); // imgKey -> { w, h, gray } pictures used by "Image to relief"
+const dropMesh = (k, v) => (k === 'mesh' || k === 'img' ? undefined : v);
 function toB64(typed) {
   const bytes = new Uint8Array(typed.buffer, typed.byteOffset, typed.byteLength);
   let bin = '';
@@ -93,6 +104,13 @@ const ringCache = new Map();
 const byId = (id) => state.objects.find((o) => o.id === id);
 const selected = () => state.objects.filter((o) => selection.has(o.id));
 const single = () => (selection.size === 1 ? byId([...selection][0]) : null);
+const activeObjects = () => state.objects.filter((o) => !o.hidden);
+// the selected shapes that can be changed (not locked, not hidden)
+const movable = () => selected().filter((o) => !o.locked && !o.hidden && views.get(o.id));
+const gizmoTarget = () => {
+  const m = movable();
+  return m.length === 1 ? m[0] : null;
+};
 
 function getRings(o) {
   const font = fonts[o.font] || fonts.sans;
@@ -110,7 +128,7 @@ function getRings(o) {
 // ---------------------------------------------------------------------------------------------
 // Settings (saved on this computer) and colour themes for the 3D view
 const SETTINGS_KEY = 'ne-settings';
-const settings = { theme: 'system', autoUpdate: true, lastSeenVersion: null };
+const settings = { theme: 'system', autoUpdate: true, lastSeenVersion: null, material: 'pla', infill: 15, minWall: 0.8, overhang: 45 };
 try {
   Object.assign(settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
 } catch (_) {
@@ -242,7 +260,7 @@ const EDGE_HOLE = new THREE.LineBasicMaterial({ color: 0x5b6b80, transparent: tr
 const EDGE_SEL = new THREE.LineBasicMaterial({ color: 0x1f5fe0 });
 
 function geomKey(o) {
-  return [o.type, o.size.join(','), o.radius, o.wall, o.points, o.text, o.font, o.fontSize, o.meshKey].join('|');
+  return [o.type, o.size.join(','), o.radius, o.wall, o.points, o.text, o.font, o.fontSize, o.meshKey, o.edgeStyle, o.edgeSize, o.edgeWhich, o.imgKey, o.threshold, o.invert].join('|');
 }
 
 function makeGeometry(buffers) {
@@ -309,6 +327,7 @@ function syncView(o) {
   v.mesh.position.set(o.pos[0], o.pos[1], o.pos[2]);
   v.mesh.rotation.set(rad(o.rot[0]), rad(o.rot[1]), rad(o.rot[2]));
   styleMaterial(o, v.mesh.material);
+  if (o.hidden) v.mesh.visible = false;
   applyObjectSelectionStyle(o);
 }
 
@@ -354,16 +373,17 @@ function scheduleCuts() {
 
 function updateCuts() {
   if (!M) return;
-  for (const v of views.values()) {
+  for (const [id, v] of views) {
     if (v.cut) {
       scene.remove(v.cut);
       v.cut.geometry.dispose();
       v.cut = null;
     }
-    v.mesh.visible = true;
+    const o = byId(id);
+    v.mesh.visible = !(o && o.hidden);
   }
-  const holes = state.objects.filter((o) => o.mode === 'hole');
-  const solids = state.objects.filter((o) => o.mode !== 'hole');
+  const holes = activeObjects().filter((o) => o.mode === 'hole');
+  const solids = activeObjects().filter((o) => o.mode !== 'hole');
   if (holes.length && solids.length) {
     const parts = holes.map((h) => buildWorld(M, h, getRings));
     const hm = parts.length === 1 ? parts[0] : M.Manifold.union(parts);
@@ -415,6 +435,8 @@ function commit() {
   if (history.stack.length > 80) history.stack.shift();
   history.idx = history.stack.length - 1;
   updateUndoButtons();
+  clearOverlay();
+  renderObjectList();
 }
 
 function updateUndoButtons() {
@@ -445,6 +467,10 @@ function applyData(d, keepSelection) {
   selection.clear();
   state.name = d.name || 'My design';
   state.objects = d.objects.filter((o) => {
+    if (o.type === 'relief') {
+      o.img = imageStore.get(o.imgKey);
+      return !!o.img;
+    }
     if (o.type !== 'mesh') return true;
     o.mesh = meshStore.get(o.meshKey);
     return !!o.mesh;
@@ -519,6 +545,21 @@ function normalizeObject(o) {
     rot: num(o.rot, [0, 0, 0]),
     size: num(o.size, def.size).map((v) => Math.max(0.1, v)),
   };
+  if (o.locked) out.locked = true;
+  if (o.hidden) out.hidden = true;
+  if (EDGE_SHAPES.includes(type) && (o.edgeStyle === 'chamfer' || o.edgeStyle === 'fillet')) {
+    out.edgeStyle = o.edgeStyle;
+    out.edgeSize = Number.isFinite(o.edgeSize) ? Math.max(0.05, o.edgeSize) : 2;
+    const ok = type === 'box' ? EDGE_WHICH_BOX : EDGE_WHICH_ROUND;
+    out.edgeWhich = ok.includes(o.edgeWhich) ? o.edgeWhich : type === 'box' ? 'all' : 'topbottom';
+  }
+  if (type === 'relief') {
+    out.img = o.img;
+    out.imgKey = o.imgKey;
+    out.threshold = Number.isFinite(o.threshold) ? Math.min(254, Math.max(1, Math.round(o.threshold))) : 128;
+    out.invert = !!o.invert;
+    out.lockAspect = o.lockAspect !== false;
+  }
   if (type === 'roundbox') out.radius = Number.isFinite(o.radius) ? Math.max(0.1, o.radius) : 4;
   if (type === 'ring') out.wall = Number.isFinite(o.wall) ? Math.max(0.1, o.wall) : 3;
   if (type === 'star') out.points = Number.isFinite(o.points) ? Math.min(12, Math.max(3, Math.round(o.points))) : 5;
@@ -572,24 +613,31 @@ function addShape(type) {
   toast(`Added "${o.name}". Drag it to move it, or use the panel on the right.`);
 }
 
+function notEditable() {
+  if (selection.size) toast('Those shapes are locked or hidden. Unlock or show them first.');
+}
+
 function deleteSelected() {
   if (!selection.size) return;
-  for (const id of selection) {
+  const doomed = [...selection].filter((id) => !byId(id).locked);
+  if (!doomed.length) return notEditable();
+  for (const id of doomed) {
     removeView(id);
     state.objects = state.objects.filter((o) => o.id !== id);
+    selection.delete(id);
   }
-  selection.clear();
   onSelectionChanged();
   scheduleCuts();
   commit();
 }
 
 function duplicateSelected() {
-  const list = selected();
-  if (!list.length) return;
+  const list = selected().filter((o) => !o.hidden);
+  if (!list.length) return notEditable();
   const copies = [];
   for (const o of list) {
     const c = { ...o, size: o.size.slice(), pos: [o.pos[0] + 10, o.pos[1] + 10, o.pos[2]], rot: o.rot.slice(), name: o.name + ' copy' };
+    delete c.locked;
     copies.push(addObject(c, { place: false }));
   }
   selection.clear();
@@ -600,8 +648,8 @@ function duplicateSelected() {
 }
 
 function dropToPlate() {
-  const list = selected();
-  if (!list.length) return;
+  const list = movable();
+  if (!list.length) return notEditable();
   let minZ = Infinity;
   for (const o of list) minZ = Math.min(minZ, worldBox(o).min.z);
   for (const o of list) {
@@ -612,8 +660,8 @@ function dropToPlate() {
 }
 
 function centerOnPlate() {
-  const list = selected();
-  if (!list.length) return;
+  const list = movable();
+  if (!list.length) return notEditable();
   const box = new THREE.Box3();
   list.forEach((o) => box.union(worldBox(o)));
   const c = box.getCenter(new THREE.Vector3());
@@ -634,7 +682,7 @@ function afterBulkMove() {
 }
 
 function nudge(dx, dy, dz) {
-  const list = selected();
+  const list = movable();
   if (!list.length) return;
   for (const o of list) {
     o.pos = [round3(o.pos[0] + dx), round3(o.pos[1] + dy), round3(o.pos[2] + dz)];
@@ -668,7 +716,7 @@ function rotateWorld(o, axis, degrees) {
 }
 
 function combineSelected() {
-  const list = selected();
+  const list = movable();
   if (list.length < 2) return;
   if (!list.some((o) => o.mode !== 'hole')) {
     toast('Select at least one solid shape to combine.');
@@ -706,7 +754,14 @@ function applyField(o, k, v) {
   if (a === 'size') {
     const i = Number(b);
     v = Math.max(0.1, v);
-    if (state.lockRatio && o.type !== 'text' && o.size[i] > 0) {
+    if (o.type === 'relief') {
+      o.size[i] = v;
+      if (o.lockAspect !== false && i < 2 && o.img) {
+        const r = o.img.h / o.img.w;
+        if (i === 0) o.size[1] = Math.max(0.1, round3(v * r));
+        else o.size[0] = Math.max(0.1, round3(v / r));
+      }
+    } else if (state.lockRatio && o.type !== 'text' && o.size[i] > 0) {
       const f = v / o.size[i];
       o.size = o.size.map((s) => Math.max(0.1, round3(s * f)));
     } else {
@@ -726,6 +781,14 @@ function applyField(o, k, v) {
     o.text = String(v).slice(0, 60);
   } else if (a === 'font') {
     o.font = FONTS[v] ? v : 'sans';
+  } else if (a === 'edgeSize') {
+    o.edgeSize = Math.min(maxEdgeSize(o), Math.max(0.1, v));
+  } else if (a === 'edgeWhich') {
+    o.edgeWhich = v;
+  } else if (a === 'threshold') {
+    o.threshold = Math.min(254, Math.max(1, Math.round(v)));
+  } else if (a === 'invert') {
+    o.invert = !!v;
   } else if (a === 'name') {
     o.name = String(v).slice(0, 60);
     return; // no geometry change, no redraw needed
@@ -754,18 +817,21 @@ const MODE_TO_GIZMO = { move: 'translate', scale: 'scale', rotate: 'rotate' };
 
 function onSelectionChanged() {
   for (const o of state.objects) applyObjectSelectionStyle(o);
-  const o = single();
+  const mv = movable();
   group = null;
-  if (o && views.get(o.id)) {
-    tc.attach(views.get(o.id).mesh);
+  if (state.mode === 'measure') {
+    tc.detach();
+  } else if (mv.length === 1) {
+    tc.attach(views.get(mv[0].id).mesh);
     tc.setMode(MODE_TO_GIZMO[state.mode]);
-  } else if (selection.size > 1) {
+  } else if (mv.length > 1) {
     refreshGroupPivot();
     tc.attach(pivot);
     tc.setMode(MODE_TO_GIZMO[state.mode]);
   } else {
     tc.detach();
   }
+  renderObjectList();
   applySnap();
   renderInspector();
   updateStatus();
@@ -781,7 +847,10 @@ function applySnap() {
 function setToolMode(mode) {
   state.mode = mode;
   document.querySelectorAll('#mode-bar button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
-  if (tc.object) tc.setMode(MODE_TO_GIZMO[mode]);
+  clearMeasure();
+  canvas.style.cursor = mode === 'measure' ? 'crosshair' : '';
+  onSelectionChanged();
+  if (tc.object && MODE_TO_GIZMO[mode]) tc.setMode(MODE_TO_GIZMO[mode]);
   updateStatus();
   render();
 }
@@ -791,7 +860,7 @@ tc.addEventListener('dragging-changed', (e) => {
   if (!e.value) onGizmoEnd();
 });
 function refreshGroupPivot() {
-  const list = selected().filter((o) => views.get(o.id));
+  const list = movable();
   if (list.length < 2) {
     group = null;
     return;
@@ -857,7 +926,7 @@ tc.addEventListener('objectChange', () => {
     applyGroupTransform();
     return;
   }
-  const o = single();
+  const o = gizmoTarget();
   if (!o) return;
   const mesh = views.get(o.id).mesh;
   if (tc.mode === 'translate') {
@@ -877,7 +946,7 @@ function onGizmoEnd() {
     render();
     return;
   }
-  const o = single();
+  const o = gizmoTarget();
   if (!o) return;
   const mesh = views.get(o.id).mesh;
   if (tc.mode === 'scale') {
@@ -905,7 +974,7 @@ function setRay(e) {
 }
 function pickId(e) {
   setRay(e);
-  const meshes = [...views.values()].map((v) => v.mesh);
+  const meshes = [...views.entries()].filter(([id]) => !byId(id)?.hidden).map(([, v]) => v.mesh);
   const hit = raycaster.intersectObjects(meshes, false)[0];
   return hit ? hit.object.userData.id : null;
 }
@@ -919,10 +988,19 @@ canvas.addEventListener(
     // Let the gizmo handle its own coloured handles. The little centre handle of the Move gizmo sits on top
     // of the shape itself, so there we treat the press as "grab the shape" instead.
     if (tc.axis && !(state.mode === 'move' && tc.axis === 'XYZ')) return;
+    if (state.mode === 'measure') {
+      measureDown = { x: e.clientX, y: e.clientY };
+      return;
+    }
     downPoint = { x: e.clientX, y: e.clientY, id: pickId(e), additive: e.shiftKey || e.ctrlKey || e.metaKey };
     const id = downPoint.id;
     if (id == null) return;
     const additive = downPoint.additive;
+    if (additive && byId(id).locked) {
+      toast('That shape is locked. Click it on its own, then press Unlock.');
+      downPoint.handled = true;
+      return;
+    }
     if (additive) {
       if (selection.has(id)) selection.delete(id);
       else selection.add(id);
@@ -935,14 +1013,14 @@ canvas.addEventListener(
       selection.add(id);
       onSelectionChanged();
     }
-    if (state.mode === 'move') {
+    if (state.mode === 'move' && !byId(id).locked) {
       const o = byId(id);
       const plane = new THREE.Plane(new THREE.Vector3(0, 0, 1), -o.pos[2]);
       const p = new THREE.Vector3();
       if (raycaster.ray.intersectPlane(plane, p)) {
         drag = {
           plane, start: p.clone(), moved: false, sx: e.clientX, sy: e.clientY,
-          origins: new Map(selected().map((s) => [s.id, s.pos.slice()])),
+          origins: new Map(movable().map((s) => [s.id, s.pos.slice()])),
         };
         orbit.enabled = false;
         canvas.setPointerCapture(e.pointerId);
@@ -979,6 +1057,11 @@ canvas.addEventListener('pointermove', (e) => {
 });
 
 function endPointer(e) {
+  if (measureDown) {
+    if (Math.hypot(e.clientX - measureDown.x, e.clientY - measureDown.y) < 4) measureClick(e);
+    measureDown = null;
+    return;
+  }
   if (drag) {
     const moved = drag.moved;
     drag = null;
@@ -1058,13 +1141,29 @@ function renderInspector() {
           <button data-act="duplicate">Duplicate</button>
           <button data-act="drop">Drop to plate</button>
           <button data-act="center">Center on plate</button>
+          <button data-act="copies" title="Make several copies in a row or grid">Make copies…</button>
+          <button data-act="lock" title="Stop these shapes being moved or changed by accident">Lock</button>
+          <button data-act="hide" title="Hide these from the view and from the export">Hide</button>
+          <button data-act="flat" title="Turn the group so its flattest side sits on the plate">Lay flat</button>
           <button class="danger" data-act="delete" style="grid-column:1/-1">Delete</button>
         </div>
         <p class="help-line">Combine turns the shapes into one piece (holes cut away what they overlap). Handy before you export, or to resize a finished part as one.</p>
-      </div>`;
+      </div>${multiTools()}${mirrorHtml()}`;
     return;
   }
   const o = list[0];
+  if (o.locked || o.hidden) {
+    body.innerHTML = `
+      <div class="name-input" style="border:0;font-weight:600">${esc(o.name)}</div>
+      <div class="section">
+        <p class="help-line" style="margin-top:0">${o.locked && o.hidden ? 'This shape is locked and hidden.' : o.locked ? 'This shape is <b>locked</b>, so it cannot be moved or changed by accident.' : 'This shape is <b>hidden</b>. It is not shown and it is left out when you export.'}</p>
+        <div class="btn-row">
+          ${o.locked ? '<button class="primary" data-act="unlock">Unlock</button>' : ''}
+          ${o.hidden ? '<button class="primary" data-act="show">Show</button>' : ''}
+        </div>
+      </div>`;
+    return;
+  }
   const isHole = o.mode === 'hole';
   const swatches = COLORS.map(
     (c) => `<button class="swatch ${o.color.toLowerCase() === c ? 'active' : ''}" data-color="${c}" style="background:${c}" title="${c}" ${isHole ? 'disabled' : ''}></button>`
@@ -1078,6 +1177,14 @@ function renderInspector() {
         .join('')}</select></div>
       ${numField('Letter size (mm)', 'fontSize', o.fontSize, { min: 1 })}
       ${numField('Thickness (mm)', 'size.2', o.size[2], { step: 0.5, min: 0.1 })}`;
+  } else if (o.type === 'relief') {
+    sizeHtml = `
+      ${numField('Width (X)', 'size.0', o.size[0], { step: 1, min: 0.1 })}
+      ${numField('Depth (Y)', 'size.1', o.size[1], { step: 1, min: 0.1 })}
+      ${numField('Thickness (mm)', 'size.2', o.size[2], { step: 0.5, min: 0.1 })}
+      <div class="field wide"><label>Dark / light cut-off</label><input type="range" data-k="threshold" min="1" max="254" value="${o.threshold ?? 128}"></div>
+      <label class="check"><input type="checkbox" data-k="invert" ${o.invert ? 'checked' : ''}> Raise the light parts instead</label>
+      <p class="help-line">The dark parts of your picture become the raised shape. Slide the cut-off if bits are missing or extra.</p>`;
   } else {
     sizeHtml = `
       ${numField('Width (X)', 'size.0', o.size[0], { step: 1, min: 0.1 })}
@@ -1099,6 +1206,7 @@ function renderInspector() {
     </div>
     ${isHole ? '' : `<div class="section"><div class="title">Colour</div><div class="swatches">${swatches}</div></div>`}
     <div class="section"><div class="title">Size</div>${sizeHtml}</div>
+    ${edgeHtml(o)}
     <div class="section">
       <div class="title">Turn it</div>
       <div class="btn-row three">
@@ -1121,9 +1229,54 @@ function renderInspector() {
         <button data-act="drop" title="Lower or raise it so its bottom sits exactly on the plate">Drop to plate</button>
         <button data-act="center" title="Move to the middle of the plate">Center on plate</button>
         <button data-act="duplicate">Duplicate</button>
+        <button data-act="copies" title="Make several copies in a row or grid">Make copies…</button>
+        <button data-act="flat" title="Turn it so its flattest side sits on the plate">Lay flat</button>
+        <button data-act="lock" title="Stop it being moved or changed by accident">Lock</button>
+        <button data-act="hide" title="Hide it from the view and from the export">Hide</button>
         <button class="danger" data-act="delete">Delete</button>
       </div>
-    </div>`;
+    </div>
+    ${mirrorHtml()}`;
+}
+
+function mirrorHtml() {
+  return `<div class="section"><div class="title">Flip (mirror)</div>
+    <div class="btn-row three">
+      <button data-mirror="x" title="Flip left to right">Left/right</button>
+      <button data-mirror="y" title="Flip front to back">Front/back</button>
+      <button data-mirror="z" title="Flip upside down">Up/down</button>
+    </div></div>`;
+}
+
+function edgeHtml(o) {
+  if (!EDGE_SHAPES.includes(o.type)) return '';
+  const st = o.edgeStyle || 'none';
+  const opts =
+    o.type === 'box'
+      ? [['all', 'Every edge'], ['top', 'Top edges'], ['bottom', 'Bottom edges'], ['topbottom', 'Top and bottom'], ['vertical', 'Upright corners']]
+      : [['top', 'Top edge'], ['bottom', 'Bottom edge'], ['topbottom', 'Top and bottom']];
+  const cur = o.edgeWhich || opts[0][0];
+  return `<div class="section"><div class="title">Edges</div>
+    <div class="seg" style="grid-template-columns:1fr 1fr 1fr">
+      <button data-edge="none" class="${st === 'none' ? 'active' : ''}">Sharp</button>
+      <button data-edge="chamfer" class="${st === 'chamfer' ? 'active' : ''}" title="A flat bevel">Chamfer</button>
+      <button data-edge="fillet" class="${st === 'fillet' ? 'active' : ''}" title="A smooth rounded edge">Fillet</button>
+    </div>
+    ${st === 'none' ? '' : `${numField('Size (mm)', 'edgeSize', o.edgeSize ?? 2, { step: 0.5, min: 0.1 })}
+      <div class="field"><label>Where</label><select data-k="edgeWhich">${opts.map(([v, l]) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${l}</option>`).join('')}</select></div>`}
+  </div>`;
+}
+
+function multiTools() {
+  const ed = movable();
+  if (ed.length < 2) return '';
+  const row = (ax, a, b, c) => `<div class="mini">${ax.toUpperCase()} direction</div>
+    <div class="btn-row three"><button data-align="${ax}:min">${a}</button><button data-align="${ax}:center">Middle</button><button data-align="${ax}:max">${c}</button></div>`;
+  return `<div class="section"><div class="title">Line up</div>
+    ${row('x', 'Left', 'Middle', 'Right')}${row('y', 'Front', 'Middle', 'Back')}${row('z', 'Bottom', 'Middle', 'Top')}
+    <div class="mini">Space evenly (needs 3 or more)</div>
+    <div class="btn-row"><button data-distribute="x">Left to right</button><button data-distribute="y">Front to back</button></div>
+  </div>`;
 }
 
 function syncInspectorValues() {
@@ -1134,6 +1287,10 @@ function syncInspectorValues() {
     const k = el.dataset.k;
     const [a, b] = k.split('.');
     const v = b === undefined ? o[a] : o[a][Number(b)];
+    if (el.type === 'checkbox') {
+      el.checked = !!v;
+      return;
+    }
     if (v === undefined) return;
     el.value = typeof v === 'number' ? String(round3(v)) : v;
   });
@@ -1145,7 +1302,8 @@ $('inspector-body').addEventListener('input', (e) => {
   const o = single();
   if (!k || !o) return;
   let v = el.value;
-  if (el.type === 'number') {
+  if (el.type === 'checkbox') v = el.checked;
+  else if (el.type === 'number') {
     v = parseFloat(v);
     if (!Number.isFinite(v)) return;
   }
@@ -1170,7 +1328,484 @@ $('inspector-body').addEventListener('click', (e) => {
   else if (btn.dataset.modeSet && o) setMode(o, btn.dataset.modeSet);
   else if (btn.dataset.color && o) setColor(o, btn.dataset.color);
   else if (btn.dataset.rot && o) rotateWorld(o, btn.dataset.rot, 90);
+  else if (btn.dataset.act === 'lock') setFlag([...selection], 'locked', true);
+  else if (btn.dataset.act === 'unlock') setFlag([...selection], 'locked', false);
+  else if (btn.dataset.act === 'hide') setFlag([...selection], 'hidden', true);
+  else if (btn.dataset.act === 'show') setFlag([...selection], 'hidden', false);
+  else if (btn.dataset.act === 'copies') openCopies();
+  else if (btn.dataset.act === 'flat') layFlat();
+  else if (btn.dataset.mirror) mirrorSelected(btn.dataset.mirror);
+  else if (btn.dataset.align) alignSelected(...btn.dataset.align.split(':'));
+  else if (btn.dataset.distribute) distributeSelected(btn.dataset.distribute);
+  else if (btn.dataset.edge && o) setEdge(o, btn.dataset.edge);
 });
+
+// ---------------------------------------------------------------------------------------------
+// 1.1.0: shapes list, lock & hide, align, copies, mirror, lay flat, measure, print check, relief
+// ---------------------------------------------------------------------------------------------
+function renderObjectList() {
+  const el = $('object-list');
+  if (!el) return;
+  if (!state.objects.length) {
+    el.innerHTML = '<p class="help-line" style="margin:0">Nothing here yet. Add a shape above.</p>';
+    return;
+  }
+  el.innerHTML = state.objects
+    .map(
+      (o) => `<div class="obj-row ${selection.has(o.id) ? 'sel' : ''} ${o.hidden ? 'dim' : ''}" data-id="${o.id}">
+        <button class="ico" data-tog="hidden" title="${o.hidden ? 'Show this shape' : 'Hide this shape'}" aria-label="${o.hidden ? 'Show' : 'Hide'} ${esc(o.name)}">${o.hidden ? '&#x25CB;' : '&#x25C9;'}</button>
+        <button class="ico" data-tog="locked" title="${o.locked ? 'Unlock this shape' : 'Lock this shape'}" aria-label="${o.locked ? 'Unlock' : 'Lock'} ${esc(o.name)}">${o.locked ? '&#x1F512;' : '&#x1F513;'}</button>
+        <span class="nm"><i style="background:${o.mode === 'hole' ? HOLE_COLOR : o.color}"></i>${esc(o.name)}${o.mode === 'hole' ? ' (hole)' : ''}</span>
+      </div>`
+    )
+    .join('');
+}
+
+function setFlag(ids, key, on) {
+  const objs = ids.map(byId).filter(Boolean);
+  if (!objs.length) return;
+  for (const o of objs) {
+    if (on) o[key] = true;
+    else delete o[key];
+    if (key === 'hidden' && on) selection.delete(o.id);
+  }
+  updateCuts();
+  onSelectionChanged();
+  updateStatus();
+  render();
+  commit();
+  const n = objs.length;
+  const what = n > 1 ? `${n} shapes` : `"${objs[0].name}"`;
+  toast(`${what} ${key === 'locked' ? (on ? 'locked' : 'unlocked') : on ? 'hidden' : 'shown'}.`);
+}
+
+function buildExtras() {
+  $('object-list').addEventListener('click', (e) => {
+    const row = e.target.closest('.obj-row');
+    if (!row) return;
+    const id = Number(row.dataset.id);
+    const o = byId(id);
+    if (!o) return;
+    const tog = e.target.closest('[data-tog]');
+    if (tog) return setFlag([id], tog.dataset.tog, !o[tog.dataset.tog]);
+    if (e.shiftKey || e.ctrlKey || e.metaKey) {
+      if (selection.has(id)) selection.delete(id);
+      else selection.add(id);
+    } else {
+      selection.clear();
+      selection.add(id);
+    }
+    onSelectionChanged();
+  });
+  $('btn-check').onclick = openPrintCheck;
+  $('check-done').onclick = () => ($('check-dialog').hidden = true);
+  $('check-show').onclick = () => {
+    $('check-dialog').hidden = true;
+    showProblems();
+  };
+  $('check-dialog').addEventListener('click', (e) => {
+    if (e.target === $('check-dialog')) $('check-dialog').hidden = true;
+  });
+  $('overlay-clear').onclick = clearOverlay;
+  $('copies-cancel').onclick = () => ($('copies-dialog').hidden = true);
+  $('copies-ok').onclick = makeCopies;
+  $('copies-dialog').addEventListener('click', (e) => {
+    if (e.target === $('copies-dialog')) $('copies-dialog').hidden = true;
+  });
+}
+
+// ----- chamfer & fillet
+function setEdge(o, style) {
+  if (style === 'none') {
+    delete o.edgeStyle;
+    delete o.edgeSize;
+    delete o.edgeWhich;
+  } else {
+    o.edgeStyle = style;
+    o.edgeSize = Math.min(maxEdgeSize(o), o.edgeSize ?? 2);
+    o.edgeWhich = o.edgeWhich || (o.type === 'box' ? 'all' : 'topbottom');
+  }
+  touch(o);
+  renderInspector();
+  commit();
+}
+
+// ----- align, distribute
+const boxOf = (o) => {
+  const b = worldBox(o);
+  return { min: [b.min.x, b.min.y, b.min.z], max: [b.max.x, b.max.y, b.max.z] };
+};
+function shiftShapes(list, deltas, axis) {
+  const i = { x: 0, y: 1, z: 2 }[axis];
+  list.forEach((o, n) => {
+    o.pos[i] = round3(o.pos[i] + deltas[n]);
+    syncView(o);
+  });
+  afterBulkMove();
+}
+function alignSelected(axis, mode) {
+  const list = movable();
+  if (list.length < 2) return notEditable();
+  shiftShapes(list, alignDeltas(list.map(boxOf), axis, mode), axis);
+}
+function distributeSelected(axis) {
+  const list = movable();
+  if (list.length < 3) return toast('Select at least 3 shapes to space them evenly.');
+  shiftShapes(list, distributeDeltas(list.map(boxOf), axis), axis);
+}
+
+// ----- copies in a row or grid
+function openCopies() {
+  const list = movable();
+  if (!list.length) return notEditable();
+  $('copies-dialog').hidden = false;
+  $('copies-across').focus();
+}
+function makeCopies() {
+  const list = movable();
+  const nx = Math.min(20, Math.max(1, Math.round(parseFloat($('copies-across').value) || 1)));
+  const ny = Math.min(20, Math.max(1, Math.round(parseFloat($('copies-back').value) || 1)));
+  const gap = Math.max(0, parseFloat($('copies-gap').value) || 0);
+  if (!list.length) return;
+  if (nx * ny === 1) return toast('Pick more than 1 across or back to make copies.');
+  if (nx * ny * list.length > 200) return toast('That would make too many shapes (over 200). Try fewer copies.');
+  const box = new THREE.Box3();
+  list.forEach((o) => box.union(worldBox(o)));
+  const size = [box.max.x - box.min.x, box.max.y - box.min.y];
+  const offsets = gridOffsets({ countX: nx, countY: ny, gap, size });
+  const ext = gridExtent({ countX: nx, countY: ny, gap, size });
+  $('copies-dialog').hidden = true;
+  const all = new Set(list.map((o) => o.id));
+  for (const [dx, dy] of offsets)
+    for (const o of list) {
+      const c = { ...o, size: o.size.slice(), pos: [round3(o.pos[0] + dx), round3(o.pos[1] + dy), o.pos[2]], rot: o.rot.slice() };
+      delete c.locked;
+      addObject(c, { place: false });
+      all.add(c.id);
+    }
+  selection.clear();
+  all.forEach((id) => selection.add(id));
+  onSelectionChanged();
+  scheduleCuts();
+  commit();
+  const over = ext[0] > state.plate || ext[1] > state.plate;
+  toast(over ? 'Copies made, but they are bigger than your printer bed. Use fewer or a smaller gap.' : `Made ${offsets.length * list.length} cop${offsets.length * list.length === 1 ? 'y' : 'ies'}.`);
+}
+
+// ----- mirror
+const SYMMETRIC = {
+  x: ['box', 'roundbox', 'cylinder', 'cone', 'sphere', 'pyramid', 'hexagon', 'ring'],
+  y: ['box', 'roundbox', 'cylinder', 'cone', 'sphere', 'pyramid', 'hexagon', 'ring'],
+  z: ['box', 'roundbox', 'cylinder', 'sphere', 'hexagon', 'ring'],
+};
+function looksSameFlipped(o, axis) {
+  if (o.rot.some((r) => Math.abs(r) > 0.001)) return false;
+  if (!SYMMETRIC[axis].includes(o.type)) return false;
+  if (axis === 'z' && o.edgeStyle && !['all', 'topbottom', 'vertical'].includes(o.edgeWhich)) return false;
+  return true;
+}
+function mirrorSelected(axis) {
+  const list = movable();
+  if (!list.length) return notEditable();
+  const i = { x: 0, y: 1, z: 2 }[axis];
+  const gb = new THREE.Box3();
+  list.forEach((o) => gb.union(worldBox(o)));
+  const gc = (gb.min.getComponent(i) + gb.max.getComponent(i)) / 2;
+  let baked = 0;
+  for (const o of list) {
+    if (!looksSameFlipped(o, axis)) {
+      const w = buildWorld(M, o, getRings);
+      const bb = w.boundingBox();
+      const c = [0, 1, 2].map((k) => (bb.min[k] + bb.max[k]) / 2);
+      const n = [axis === 'x' ? 1 : 0, axis === 'y' ? 1 : 0, axis === 'z' ? 1 : 0];
+      const t1 = w.translate([-c[0], -c[1], -c[2]]);
+      const t2 = t1.mirror(n);
+      const t3 = t2.translate(c);
+      const b = bakeOne(t3, { name: o.name, mode: o.mode, color: o.color });
+      [w, t1, t2, t3].forEach((m) => m.delete());
+      b.id = o.id;
+      b.meshKey = state.nextMesh++;
+      meshStore.set(b.meshKey, b.mesh);
+      removeView(o.id);
+      state.objects[state.objects.indexOf(o)] = b;
+      syncView(b);
+      baked++;
+    }
+  }
+  const after = movable();
+  if (list.length > 1) for (const o of after) o.pos[i] = round3(2 * gc - o.pos[i]);
+  for (const o of after) syncView(o);
+  if (!baked && list.length === 1) return toast('That shape looks the same flipped, so nothing changed.');
+  onSelectionChanged();
+  scheduleCuts();
+  updateStatus();
+  render();
+  commit();
+  if (baked) toast('Flipped. Shapes that were not symmetrical became a plain model, so their sizes are now fixed to the Resize handles.');
+}
+
+// ----- lay flat
+function layFlat() {
+  const list = movable();
+  if (!list.length) return notEditable();
+  const res = buildResult(M, list, getRings);
+  if (!res || res.isEmpty()) {
+    if (res) res.delete();
+    return toast('Nothing solid to lay flat.');
+  }
+  const { positions, indices } = toBuffers(res);
+  const hull = M.Manifold.hull([res]);
+  const hb = toBuffers(hull);
+  const bb = res.boundingBox();
+  res.delete();
+  hull.delete();
+  const best = bestFlatSide(positions, indices, hb, { angle: settings.overhang });
+  if (!best) return toast('Could not find a flat side that this shape can stand on.');
+  const down = new THREE.Vector3(0, 0, -1);
+  const nrm = new THREE.Vector3(...best.normal).normalize();
+  if (nrm.distanceTo(down) < 0.001) return toast('It is already lying on its flattest side.');
+  const q = new THREE.Quaternion().setFromUnitVectors(nrm, down);
+  const c = new THREE.Vector3((bb.min[0] + bb.max[0]) / 2, (bb.min[1] + bb.max[1]) / 2, (bb.min[2] + bb.max[2]) / 2);
+  for (const o of list) {
+    const p = new THREE.Vector3(...o.pos).sub(c).applyQuaternion(q).add(c);
+    const e = new THREE.Euler(rad(o.rot[0]), rad(o.rot[1]), rad(o.rot[2]), 'ZYX');
+    const nq = new THREE.Quaternion().setFromEuler(e).premultiply(q);
+    e.setFromQuaternion(nq, 'ZYX');
+    o.rot = [deg(e.x), deg(e.y), deg(e.z)].map((v) => round3(Math.abs(v) < 1e-6 ? 0 : v));
+    o.pos = [round3(p.x), round3(p.y), round3(p.z)];
+    syncView(o);
+  }
+  const box = new THREE.Box3();
+  list.forEach((o) => box.union(worldBox(o)));
+  for (const o of list) {
+    o.pos[2] = round3(o.pos[2] - box.min.z);
+    syncView(o);
+  }
+  afterBulkMove();
+  toast(best.stable ? 'Turned onto its flattest side.' : 'Turned onto its best side, but it may still be a little wobbly. Check it in your slicer.');
+}
+
+// ----- measure
+function clearMeasure() {
+  measurePts = [];
+  if (measureObj) {
+    scene.remove(measureObj);
+    measureObj.traverse((c) => c.geometry && c.geometry.dispose());
+    measureObj = null;
+  }
+  const l = $('measure-label');
+  if (l) l.hidden = true;
+}
+function measureClick(e) {
+  setRay(e);
+  const meshes = [...views.entries()].filter(([id]) => !byId(id)?.hidden).map(([, v]) => v.mesh);
+  const hit = raycaster.intersectObjects(meshes, false)[0];
+  let p = null;
+  if (hit) {
+    p = hit.point.clone();
+    const pos = hit.object.geometry.attributes.position;
+    let bd = Infinity;
+    for (const i of [hit.face.a, hit.face.b, hit.face.c]) {
+      const v = new THREE.Vector3().fromBufferAttribute(pos, i);
+      hit.object.localToWorld(v);
+      const d = v.distanceTo(hit.point);
+      if (d < bd) {
+        bd = d;
+        if (d < 2.5) p = v;
+      }
+    }
+  } else {
+    const q = new THREE.Vector3();
+    if (raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), q) && Math.abs(q.x) <= state.plate / 2 && Math.abs(q.y) <= state.plate / 2) p = q;
+  }
+  if (!p) return;
+  if (measurePts.length >= 2) clearMeasure();
+  measurePts.push(p);
+  drawMeasure();
+}
+function drawMeasure() {
+  if (measureObj) {
+    scene.remove(measureObj);
+    measureObj.traverse((c) => c.geometry && c.geometry.dispose());
+  }
+  measureObj = new THREE.Group();
+  const col = 0xff3d00;
+  const pts = new THREE.Points(
+    new THREE.BufferGeometry().setFromPoints(measurePts),
+    new THREE.PointsMaterial({ color: col, size: 9, sizeAttenuation: false, depthTest: false })
+  );
+  pts.renderOrder = 20;
+  measureObj.add(pts);
+  const l = $('measure-label');
+  if (measurePts.length === 2) {
+    const line = new THREE.Line(new THREE.BufferGeometry().setFromPoints(measurePts), new THREE.LineBasicMaterial({ color: col, depthTest: false }));
+    line.renderOrder = 20;
+    measureObj.add(line);
+    const [a, b] = measurePts;
+    l.innerHTML = `<b>${a.distanceTo(b).toFixed(1)} mm</b> <span>across ${Math.abs(b.x - a.x).toFixed(1)} · back ${Math.abs(b.y - a.y).toFixed(1)} · up ${Math.abs(b.z - a.z).toFixed(1)}</span>`;
+    l.hidden = false;
+  } else {
+    l.innerHTML = 'Now click the second point.';
+    l.hidden = false;
+  }
+  scene.add(measureObj);
+  render();
+}
+
+// ----- print check
+let lastCheck = null;
+function clearOverlay() {
+  if (!overlay) return;
+  scene.remove(overlay);
+  overlay.traverse((c) => c.geometry && c.geometry.dispose());
+  overlay = null;
+  $('overlay-banner').hidden = true;
+  render();
+}
+function showProblems() {
+  if (!lastCheck) return;
+  clearOverlay();
+  overlay = new THREE.Group();
+  const add = (tris, color) => {
+    if (!tris.length) return;
+    const v = new Float32Array(tris.length * 9);
+    tris.forEach((t, n) => {
+      for (let k = 0; k < 3; k++) for (let c = 0; c < 3; c++) v[n * 9 + k * 3 + c] = lastCheck.pos[lastCheck.idx[t * 3 + k] * 3 + c];
+    });
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.BufferAttribute(v, 3));
+    const m = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }));
+    m.raycast = () => {};
+    overlay.add(m);
+  };
+  add(lastCheck.thin, 0xe53935);
+  add(lastCheck.over, 0xfb8c00);
+  scene.add(overlay);
+  const parts = [];
+  if (lastCheck.thin.length) parts.push('<b style="color:#e53935">Red</b> = too thin');
+  if (lastCheck.over.length) parts.push('<b style="color:#fb8c00">Orange</b> = hangs out, may need supports');
+  $('overlay-text').innerHTML = parts.length ? parts.join(' · ') : 'No problem spots to show.';
+  $('overlay-banner').hidden = false;
+  render();
+}
+function openPrintCheck() {
+  if (!M) return;
+  const dlg = $('check-dialog');
+  const body = $('check-body');
+  $('check-show').hidden = true;
+  dlg.hidden = false;
+  const objs = activeObjects();
+  if (!objs.some((o) => o.mode !== 'hole')) {
+    body.innerHTML = '<p>Add at least one solid shape first, then run the check again.</p>';
+    return;
+  }
+  body.innerHTML = '<p>Checking your design…</p>';
+  setTimeout(() => {
+    const res = buildResult(M, objs, getRings);
+    if (!res || res.isEmpty()) {
+      if (res) res.delete();
+      body.innerHTML = '<p>The holes removed everything, so there is nothing to print.</p>';
+      return;
+    }
+    const { positions, indices } = toBuffers(res);
+    const parts = res.decompose();
+    const half = state.plate / 2 + 0.01;
+    let floating = 0, outside = 0, below = 0, tiny = 0;
+    for (const pt of parts) {
+      const b = pt.boundingBox();
+      if (b.min[2] > 0.05) floating++;
+      else if (b.min[2] < -0.05) below++;
+      if (b.min[0] < -half || b.max[0] > half || b.min[1] < -half || b.max[1] > half) outside++;
+      if (Math.max(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]) < 3 || pt.volume() < 5) tiny++;
+      pt.delete();
+    }
+    const bb = res.boundingBox();
+    res.delete();
+    const size = [0, 1, 2].map((k) => bb.max[k] - bb.min[k]);
+    const st = meshStats(positions, indices);
+    const est = estimatePrint({ volume: st.volume, area: st.area, height: size[2] }, { material: settings.material, infill: settings.infill / 100 });
+    const thin = findThinWalls(positions, indices, { minWall: settings.minWall });
+    const over = findOverhangs(positions, indices, { angle: settings.overhang });
+    lastCheck = { pos: positions, idx: indices, thin: thin.triangles, over: over.triangles };
+    const matName = (MATERIALS[settings.material] && MATERIALS[settings.material].label) || settings.material.toUpperCase();
+    const items = [];
+    const item = (ok, text) => items.push(`<li class="${ok ? 'ok' : 'warn'}"><span>${ok ? '&#x2713;' : '&#x26A0;'}</span><div>${text}</div></li>`);
+    item(!floating, floating ? `${floating} piece${floating > 1 ? 's are' : ' is'} floating above the plate. Use <b>Drop to plate</b> on ${floating > 1 ? 'them' : 'it'}.` : 'Everything sits on the plate.');
+    if (below) item(false, `${below} piece${below > 1 ? 's go' : ' goes'} below the plate. Use <b>Drop to plate</b>.`);
+    item(!outside, outside ? `${outside} piece${outside > 1 ? 's stick' : ' sticks'} out past the printer bed.` : 'Everything fits on the printer bed.');
+    item(!tiny, tiny ? `${tiny} tiny piece${tiny > 1 ? 's' : ''} (under 3 mm). ${tiny > 1 ? 'They' : 'It'} may not print or may come off the plate. Did a shape get left behind?` : 'No tiny stray pieces.');
+    item(!thin.triangles.length, thin.triangles.length ? `Some walls are thinner than ${settings.minWall} mm (about ${Math.round(thin.area)} mm² of surface). They may not print well. Make them thicker.` : `No walls thinner than ${settings.minWall} mm.`);
+    item(!over.triangles.length, over.triangles.length ? `Some parts hang out over nothing (about ${Math.round(over.area)} mm²). Your slicer may need to add supports, or try <b>Lay flat</b>.` : 'No big overhangs. It should print without supports.');
+    body.innerHTML = `
+      <div class="est">
+        <div><small>Size</small><b>${size.map((v) => v.toFixed(1)).join(' × ')} mm</b></div>
+        <div><small>Plastic (${matName}, ${settings.infill}% fill)</small><b>about ${est.grams < 10 ? est.grams.toFixed(1) : Math.round(est.grams)} g</b></div>
+        <div><small>Print time</small><b>about ${formatDuration(est.minutes)}</b></div>
+      </div>
+      <p class="help-line" style="margin:6px 0 12px">A rough guess to help you plan. Your slicer will give exact numbers. Change the plastic and fill in Settings.</p>
+      <ul class="checks">${items.join('')}</ul>`;
+    $('check-show').hidden = !(thin.triangles.length || over.triangles.length);
+  }, 40);
+}
+
+// ----- image to relief
+async function decodeImage(name, bytes) {
+  const ext = (name.split('.').pop() || '').toLowerCase();
+  const mime = { svg: 'image/svg+xml', png: 'image/png', webp: 'image/webp', gif: 'image/gif', bmp: 'image/bmp' }[ext] || 'image/jpeg';
+  const url = URL.createObjectURL(new Blob([bytes], { type: mime }));
+  try {
+    const im = new Image();
+    im.src = url;
+    await im.decode();
+    let nw = im.naturalWidth || 512;
+    let nh = im.naturalHeight || 512;
+    const target = ext === 'svg' || Math.max(nw, nh) < 200 ? 256 : MAX_SIDE;
+    const sc = Math.min(target / Math.max(nw, nh), ext === 'svg' ? 4 : 2);
+    const w = Math.max(8, Math.round(nw * sc));
+    const h = Math.max(8, Math.round(nh * sc));
+    const cv = document.createElement('canvas');
+    cv.width = w;
+    cv.height = h;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#fff'; // see-through parts count as white (no plastic)
+    ctx.fillRect(0, 0, w, h);
+    ctx.drawImage(im, 0, 0, w, h);
+    const px = ctx.getImageData(0, 0, w, h).data;
+    return toGray(px, w, h);
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+async function importImage(name, bytes) {
+  if (!M) return;
+  try {
+    toast(`Reading ${name}…`);
+    const img = await decodeImage(name, bytes);
+    const long = Math.min(60, state.plate * 0.8);
+    const size = img.w >= img.h ? [long, round3((long * img.h) / img.w), 3] : [round3((long * img.w) / img.h), long, 3];
+    const imgKey = state.nextMesh++;
+    imageStore.set(imgKey, img);
+    const label = name.replace(/\.[^.]+$/, '').slice(0, 40) || 'Relief';
+    const o = normalizeObject({
+      type: 'relief', name: `Relief: ${label}`, mode: 'solid', color: COLORS[state.objects.length % COLORS.length],
+      size, pos: [0, 0, size[2] / 2], rot: [0, 0, 0], img, imgKey, threshold: 128, invert: false, lockAspect: true,
+    });
+    const rings = reliefRings(img, { width: size[0], height: size[1], threshold: 128, invert: false });
+    addObject(o);
+    selection.clear();
+    selection.add(o.id);
+    onSelectionChanged();
+    scheduleCuts();
+    commit();
+    toast(
+      rings.length
+        ? `Made a relief from "${label}". Dark parts are raised. Use the cut-off slider if it looks wrong.`
+        : 'Nothing was found in that picture. Try a picture with dark shapes on a light background, or the "Raise the light parts" box.'
+    );
+  } catch (err) {
+    window.alert('Sorry, that picture could not be read. Try a PNG or JPG image.');
+  }
+}
 
 // Left panel
 function buildLeftPanel() {
@@ -1215,6 +1850,7 @@ function newDesign(askFirst = true) {
   state.nextMesh = 1;
   state.counters = {};
   meshStore.clear();
+  imageStore.clear();
   state.name = 'My design';
   $('project-name').value = state.name;
   onSelectionChanged();
@@ -1234,11 +1870,12 @@ function newDesign(askFirst = true) {
 // ---------------------------------------------------------------------------------------------
 function updateStatus() {
   if (group && !tc.dragging) refreshGroupPivot();
-  const solids = state.objects.filter((o) => o.mode !== 'hole' && views.get(o.id));
+  const solids = activeObjects().filter((o) => o.mode !== 'hole' && views.get(o.id));
   $('empty-hint').style.display = state.objects.length ? 'none' : '';
 
   let hint;
-  if (!selection.size) hint = 'Click a shape to select it. Drag empty space to look around · scroll to zoom · right-drag to slide the view.';
+  if (state.mode === 'measure') hint = 'Measure: click one point on your model or the plate, then a second point. Esc stops measuring.';
+  else if (!selection.size) hint = 'Click a shape to select it. Drag empty space to look around · scroll to zoom · right-drag to slide the view.';
   else if (selection.size > 1) hint = 'Several shapes selected: drag to move them together. Combine merges them into one piece.';
   else if (state.mode === 'move') hint = 'Drag the shape to move it · arrow keys nudge it · Shift+click adds more shapes to the selection.';
   else if (state.mode === 'scale') hint = 'Drag the coloured handles to resize, or type exact sizes in the panel on the right.';
@@ -1301,9 +1938,12 @@ async function saveProject() {
     const m = o.type === 'mesh' && meshStore.get(o.meshKey);
     if (m && !meshes[o.meshKey]) meshes[o.meshKey] = { v: toB64(m.v), t: toB64(m.t) };
   }
+  const images = {};
+  for (const o of state.objects)
+    if (o.type === 'relief' && o.img && !images[o.imgKey]) images[o.imgKey] = { w: o.img.w, h: o.img.h, g: toB64(o.img.gray) };
   const data = JSON.stringify(
     {
-      app: 'novelty-editor', version: 2, name: state.name, plate: state.plate, objects: state.objects, meshes,
+      app: 'novelty-editor', version: 3, images, name: state.name, plate: state.plate, objects: state.objects, meshes,
       nextId: state.nextId, nextMesh: state.nextMesh, counters: state.counters,
     },
     dropMesh
@@ -1328,6 +1968,8 @@ async function pickFile(filters) {
     inp.click();
   });
 }
+const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'svg']);
+const IMAGE_FILTER = { name: 'Pictures', extensions: ['png', 'jpg', 'jpeg', 'webp', 'bmp', 'gif', 'svg'] };
 const PROJECT_FILTER = { name: 'Novelty design', extensions: ['novelty'] };
 const MODEL_FILTER = { name: '3D models (STL, OBJ, 3MF)', extensions: ['stl', 'obj', '3mf'] };
 
@@ -1345,6 +1987,8 @@ function handleFile(name, bytes) {
   if (ext === 'novelty' || ext === 'json') {
     if (state.objects.length && !window.confirm('Open this design and replace your current one? Unsaved changes will be lost.')) return;
     loadProjectText(new TextDecoder().decode(bytes));
+  } else if (IMAGE_EXT.has(ext)) {
+    importImage(name, bytes);
   } else {
     importModelFile(name, bytes);
   }
@@ -1400,13 +2044,18 @@ function loadProjectText(text) {
     if (d.app !== 'novelty-editor' || !Array.isArray(d.objects)) throw new Error('not a Novelty Editor file');
     const store = new Map();
     for (const [k, m] of Object.entries(d.meshes || {})) store.set(Number(k), { v: fromB64(m.v, Float32Array), t: fromB64(m.t, Uint32Array) });
-    const allowed = new Set([...SHAPE_ORDER, 'mesh']);
+    const imgs = new Map();
+    for (const [k, im] of Object.entries(d.images || {}))
+      if (im && im.w > 0 && im.h > 0) imgs.set(Number(k), { w: im.w, h: im.h, gray: fromB64(im.g, Uint8Array) });
+    const allowed = new Set([...SHAPE_ORDER, 'mesh', 'relief']);
     const objects = [];
     let maxId = 0;
     for (const raw of d.objects) {
       if (!raw || !allowed.has(raw.type)) continue;
       if (raw.type === 'mesh' && !store.has(raw.meshKey)) continue;
+      if (raw.type === 'relief' && !(imgs.get(raw.imgKey) && imgs.get(raw.imgKey).gray.length === imgs.get(raw.imgKey).w * imgs.get(raw.imgKey).h)) continue;
       const o = normalizeObject(raw);
+      if (o.type === 'relief') o.img = imgs.get(raw.imgKey);
       if (o.type === 'mesh') o.mesh = store.get(raw.meshKey);
       o.id = Number.isFinite(raw.id) ? raw.id : maxId + 1;
       maxId = Math.max(maxId, o.id);
@@ -1415,7 +2064,9 @@ function loadProjectText(text) {
     const plate = PLATES.some((p) => p.size === d.plate) ? d.plate : state.plate;
     meshStore.clear();
     for (const [k, v] of store) meshStore.set(k, v);
-    const maxKey = Math.max(0, ...store.keys());
+    imageStore.clear();
+    for (const [k, v] of imgs) imageStore.set(k, v);
+    const maxKey = Math.max(0, ...store.keys(), ...imgs.keys());
     applyData({ name: d.name, objects, nextId: Math.max(maxId + 1, d.nextId || 0), nextMesh: Math.max(maxKey + 1, d.nextMesh || 1), counters: d.counters, plate }, false);
     history.stack = [];
     history.idx = -1;
@@ -1438,9 +2089,12 @@ async function exportAs(format) {
   if (!M) return;
   const fmt = EXPORT_FORMATS[format];
   if (!fmt) return;
+  const objs = activeObjects();
+  const hiddenCount = state.objects.length - objs.length;
+  if (hiddenCount && !window.confirm(`${hiddenCount} hidden shape${hiddenCount > 1 ? 's' : ''} will be left out of the file.\n\nExport anyway?`)) return;
   let bytes;
   if (format === 'glb') {
-    const parts = buildColoredParts(M, state.objects, getRings);
+    const parts = buildColoredParts(M, objs, getRings);
     if (!parts.length) {
       toast('Nothing to export yet. Add at least one solid shape first.');
       return;
@@ -1448,7 +2102,7 @@ async function exportAs(format) {
     bytes = writeGLB(parts.map((p) => ({ name: p.name, color: p.color, ...toBuffers(p.manifold) })), state.name);
     parts.forEach((p) => p.manifold.delete());
   } else {
-    const res = buildResult(M, state.objects, getRings);
+    const res = buildResult(M, objs, getRings);
     if (!res || res.isEmpty()) {
       if (res) res.delete();
       toast('Nothing to export yet. Add at least one solid shape first.');
@@ -1529,6 +2183,11 @@ function buildTopBar() {
     }
   });
   $('btn-import').onclick = importModel;
+  $('btn-relief').onclick = async () => {
+    const f = await pickFile([IMAGE_FILTER]);
+    if (f) handleFile(f.name, f.bytes);
+  };
+  buildExtras();
   $('btn-help').onclick = () => ($('welcome').hidden = false);
   $('btn-settings').onclick = openSettings;
   document.querySelectorAll('#mode-bar button').forEach((b) => (b.onclick = () => setToolMode(b.dataset.mode)));
@@ -1564,9 +2223,13 @@ window.addEventListener('keydown', (e) => {
   const mod = e.ctrlKey || e.metaKey;
   if (e.key === 'Escape') {
     if (!$('whatsnew-dialog').hidden) closeWhatsNew();
+    else if (!$('copies-dialog').hidden) $('copies-dialog').hidden = true;
+    else if (!$('check-dialog').hidden) $('check-dialog').hidden = true;
     else if (!$('settings-dialog').hidden) $('settings-dialog').hidden = true;
     else if (!$('export-dialog').hidden) $('export-dialog').hidden = true;
     else if (!$('welcome').hidden) closeWelcome();
+    else if (state.mode === 'measure') setToolMode('move');
+    else if (overlay) clearOverlay();
     else if (selection.size) {
       selection.clear();
       onSelectionChanged();
@@ -1583,7 +2246,7 @@ window.addEventListener('keydown', (e) => {
   if (mod && e.key.toLowerCase() === 'd') { e.preventDefault(); duplicateSelected(); return; }
   if (mod && e.key.toLowerCase() === 'a') {
     e.preventDefault();
-    state.objects.forEach((o) => selection.add(o.id));
+    state.objects.filter((o) => !o.hidden && !o.locked).forEach((o) => selection.add(o.id));
     onSelectionChanged();
     return;
   }
@@ -1591,6 +2254,7 @@ window.addEventListener('keydown', (e) => {
   if (e.key === '1') return setToolMode('move');
   if (e.key === '2') return setToolMode('scale');
   if (e.key === '3') return setToolMode('rotate');
+  if (e.key === '4') return setToolMode('measure');
   if (e.key.toLowerCase() === 'f') return fitView();
   const step = (state.snap || 1) * (e.shiftKey ? 10 : 1);
   const arrows = { ArrowLeft: [-step, 0, 0], ArrowRight: [step, 0, 0], ArrowUp: [0, step, 0], ArrowDown: [0, -step, 0], PageUp: [0, 0, step], PageDown: [0, 0, -step] };
@@ -1702,6 +2366,23 @@ function openSettings() {
   $('settings-dialog').hidden = false;
 }
 function buildSettings() {
+  $('set-material').innerHTML = Object.entries(MATERIALS).map(([k, m]) => `<option value="${k}">${m.label || k.toUpperCase()}</option>`).join('');
+  $('set-material').value = settings.material;
+  $('set-infill').value = settings.infill;
+  $('set-minwall').value = settings.minWall;
+  $('set-material').onchange = (e) => { settings.material = e.target.value; saveSettings(); };
+  $('set-infill').onchange = (e) => {
+    const v = Math.min(100, Math.max(0, parseFloat(e.target.value)));
+    settings.infill = Number.isFinite(v) ? v : 15;
+    e.target.value = settings.infill;
+    saveSettings();
+  };
+  $('set-minwall').onchange = (e) => {
+    const v = Math.min(5, Math.max(0.2, parseFloat(e.target.value)));
+    settings.minWall = Number.isFinite(v) ? v : 0.8;
+    e.target.value = settings.minWall;
+    saveSettings();
+  };
   document.querySelectorAll('[data-theme-choice]').forEach((b) => {
     b.onclick = () => {
       settings.theme = b.dataset.themeChoice;
@@ -1832,7 +2513,7 @@ async function start() {
   const sawWhatsNew = checkWhatsNew();
   if (!welcomed && !sawWhatsNew) $('welcome').hidden = false;
   // handy for debugging and automated tests
-  window.__ne = { settings, applyTheme, updateState: () => updateState, camera, state, selection, addShape, M, views, exportSTL, exportAs, importModelFile, meshStore, pivot, tc, refreshGroupPivot, applyGroupTransform, combineSelected, buildResult: () => buildResult(M, state.objects, getRings) };
+  window.__ne = { syncView, handleFile, loadProjectText, setToolMode, undo, redo, activeObjects, imageStore, settings, applyTheme, updateState: () => updateState, camera, state, selection, addShape, M, views, exportSTL, exportAs, importModelFile, meshStore, pivot, tc, refreshGroupPivot, applyGroupTransform, combineSelected, buildResult: () => buildResult(M, state.objects, getRings) };
 }
 
 start();
