@@ -1,5 +1,5 @@
-# Builds the Windows installer and attaches it to a GitHub Release.
-# (To add Mac or Linux later, add a matrix entry: macos-latest -> npx electron-builder --mac ..., ubuntu-latest -> npx electron-builder --linux ...)
+# Builds the Windows installer (.exe) and the Mac installer (.dmg, works on Apple chip and Intel Macs) and attaches them to a GitHub Release.
+# (To add Linux later, add a matrix entry: ubuntu-latest -> npx electron-builder --linux ...)
 # To publish a version:  1) set "version" in package.json and add a src/changelog.js entry
 #                        2) git tag v1.0.1   3) git push --tags
 # The installers plus latest*.yml (what the in-app updater reads) are attached to the Release.
@@ -21,6 +21,8 @@ jobs:
         include:
           - os: windows-latest
             build: npx electron-builder --win --x64 --publish never $PUB
+          - os: macos-latest
+            build: npx electron-builder --mac --universal --publish never $PUB
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -49,6 +51,7 @@ jobs:
           name: installers-${{ matrix.os }}
           path: |
             dist/*.exe
+            dist/*.dmg
             dist/latest*.yml
             dist/*.blockmap
       - name: Attach to the GitHub Release
@@ -57,5 +60,6 @@ jobs:
         with:
           files: |
             dist/*.exe
+            dist/*.dmg
             dist/latest*.yml
             dist/*.blockmap

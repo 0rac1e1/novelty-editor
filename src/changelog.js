@@ -2,6 +2,14 @@
 // The newest entry's version must match package.json (npm test checks this).
 export const CHANGELOG = [
   {
+    version: '1.1.1',
+    date: '2026-12-02',
+    title: 'Novelty Editor now has a Mac version',
+    items: [
+      { title: 'Mac installer', text: 'There is now a download for Mac as well as Windows. Nothing changes in how the editor works.' },
+    ],
+  },
+  {
     version: '1.1.0',
     date: '2026-11-16',
     title: 'Novelty Editor 1.1: printing help and easier editing',

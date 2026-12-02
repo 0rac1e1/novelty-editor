@@ -60,11 +60,14 @@ git tag v1.0.0
 git push --tags
 ```
 
-The workflow in `.github/workflows/release.yml` builds the Windows installer and attaches it to a GitHub Release. The file is always called `Novelty-Editor-Setup.exe`, so this link never changes:
+The workflow in `.github/workflows/release.yml` builds the Windows installer and the Mac installer (one `.dmg` that works on both Apple chip and Intel Macs) and attaches them to a GitHub Release. The files are always called `Novelty-Editor-Setup.exe` and `Novelty-Editor-Mac.dmg`, so these links never change:
 
 `https://github.com/<owner>/<repo>/releases/latest/download/Novelty-Editor-Setup.exe`
 
-Mac and Linux builds still work locally (`npm run dist` on that system) but are not built on GitHub. To add them, copy a matrix entry in the workflow.
+`https://github.com/<owner>/<repo>/releases/latest/download/Novelty-Editor-Mac.dmg`
+
+Mac: open the `.dmg`, drag the app into Applications. The first time, right-click the app and choose **Open** (then **Open** again), because the app is not signed with a paid Apple account. Mac copies do not update themselves; download the new `.dmg` and replace the app.
+Linux builds still work locally (`npm run dist` on Linux) but are not built on GitHub.
 It refuses to build if the tag (`v1.0.0`) does not match the version in `package.json`.
 
 ## Settings, dark mode and updates
