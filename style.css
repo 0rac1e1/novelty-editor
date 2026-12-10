@@ -222,9 +222,9 @@ ul.checks li { display: flex; gap: 10px; align-items: flex-start; font-size: 14p
 ul.checks li span { font-weight: 700; width: 18px; text-align: center; }
 ul.checks li.ok span { color: var(--ok); }
 ul.checks li.warn span { color: var(--warn); }
-#copies-dialog .field { display: block; margin-top: 10px; }
-#copies-dialog .field label { display: block; margin-bottom: 3px; font-size: 13px; color: var(--muted); }
-#copies-dialog input { width: 100%; }
+#copies-dialog .field, #bed-dialog .field { display: block; margin-top: 10px; }
+#copies-dialog .field label, #bed-dialog .field label { display: block; margin-bottom: 3px; font-size: 13px; color: var(--muted); }
+#copies-dialog input, #bed-dialog input { width: 100%; }
 .setting .row label { font-size: 13px; display: flex; flex-direction: column; gap: 3px; }
 
 @media (max-width: 1560px) {
@@ -237,3 +237,17 @@ ul.checks li.warn span { color: var(--warn); }
   #topbar { gap: 8px; padding: 0 8px; }
   #btn-undo, #btn-redo { padding-left: 8px; padding-right: 8px; }
 }
+
+/* ---- 1.2.0 ---- */
+.grp-row { font-size: 12px; font-weight: 600; color: var(--muted); padding: 4px 6px 2px; cursor: pointer; border-radius: 6px; }
+.grp-row:hover { background: var(--hover, rgba(127,127,127,.12)); }
+.obj-row.in-grp { margin-left: 12px; }
+.help-line.warn-line { color: var(--warn); }
+.pop-panel { position: absolute; left: 14px; bottom: 14px; width: 330px; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; box-shadow: 0 8px 24px rgba(0,0,0,.22); z-index: 5; }
+.pop-panel[hidden], #points-banner[hidden] { display: none; }
+.pop-panel h3 { margin: 0 0 6px; font-size: 15px; }
+.pop-panel .row { display: flex; }
+#points-banner { position: absolute; top: 12px; left: 50%; transform: translateX(-50%); background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 10px; padding: 6px 8px 6px 14px; font-size: 13.5px; box-shadow: 0 4px 14px rgba(0,0,0,.18); display: flex; gap: 10px; align-items: center; z-index: 5; }
+#copies-grid[hidden], #copies-circle[hidden] { display: none; }
+
+.logo-img { width: 28px; height: 28px; margin: -4px -2px -4px -4px; vertical-align: middle; }

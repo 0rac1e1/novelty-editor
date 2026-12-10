@@ -27,7 +27,10 @@ Run the automated tests: `npm test`
 6. **Print check** (top bar) looks for thin walls, overhangs, tiny pieces and parts off the bed, and guesses plastic weight and print time (set the plastic and fill in Settings). **Lay flat** turns a shape onto its flattest side.
 7. **Line up** shapes, space them evenly, make **copies** in a row or grid, **flip** them, **lock** or **hide** them, and **measure** between two points (`4`).
    **Chamfer / fillet** bevel or round box, cylinder and hexagon edges. **Image to relief** turns a PNG, JPG or SVG into a raised shape.
-8. **Export** as 3MF or STL for printing, OBJ for other 3D programs, or GLB (with colours) for websites and previews.
+8. **Draw** (`5`) your own outline on the plate and pull it up into a shape; **Edit points** to drag the corners. Turn a drawing or a picture into a **cookie cutter**.
+   **Hollow** shapes (open top for pots), **Cut in half** with alignment pins, add a **brim**, and use **Fit** to make slot-together parts 0.2 mm bigger or smaller.
+   **Group** shapes (`Ctrl+G`), make copies **around a circle**, and drag with **guide lines** that snap to other shapes. Set a **custom printer bed** size in the bed list.
+9. **Export** as 3MF (keeps colours, one part per colour) or STL for printing, OBJ for other 3D programs, or GLB (with colours) for websites and previews.
    Before a print export, the editor warns you if a part floats above the plate or sticks out past your printer bed.
 
 Two examples are built in (name keychain, pencil cup). Everything is in millimetres, Z is up, and the plate centre is (0, 0).
@@ -45,7 +48,7 @@ Imported models must be "watertight" (no gaps in the surface). If one is not, th
 in your slicer first. Inside-out models are flipped back automatically.
 
 ### Shortcuts
-`1` `2` `3` `4` Move / Resize / Rotate / Measure  ·  `Del` delete  ·  `Ctrl/Cmd+Z` undo  ·  `Ctrl/Cmd+Shift+Z` redo  ·
+`1` `2` `3` `4` `5` Move / Resize / Rotate / Measure / Draw  ·  `Del` delete  ·  `Ctrl/Cmd+Z` undo  ·  `Ctrl/Cmd+Shift+Z` redo  ·
 `Ctrl/Cmd+D` duplicate  ·  `Ctrl/Cmd+A` select all  ·  `Ctrl/Cmd+S` save  ·  `Ctrl/Cmd+O` open  ·  `Ctrl/Cmd+E` export  ·  `Ctrl/Cmd+,` settings  ·
 arrow keys nudge (Shift = x10), `PageUp/PageDown` raise/lower  ·  `F` zoom to fit
 

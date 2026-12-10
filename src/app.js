@@ -7,13 +7,13 @@ import { toCreasedNormals } from 'three/addons/utils/BufferGeometryUtils.js';
 import Module from 'manifold-3d';
 import * as opentype from 'opentype.js';
 import {
-  buildLocal, buildWorld, buildResult, buildColoredParts, toBuffers, toSTL, bakeToObjects, bakeOne,
-  EDGE_SHAPES, EDGE_WHICH_BOX, EDGE_WHICH_ROUND, maxEdgeSize,
+  buildLocal, buildWorld, buildResult, buildColoredParts, toBuffers, toSTL, bakeToObjects, bakeOne, buildColorPieces,
+  EDGE_SHAPES, EDGE_WHICH_BOX, EDGE_WHICH_ROUND, maxEdgeSize, HOLLOW_SHAPES, maxHollow, cutInHalf, makeBrim,
 } from './geometry.js';
-import { alignDeltas, distributeDeltas, gridOffsets, gridExtent } from './layout.js';
+import { alignDeltas, distributeDeltas, gridOffsets, gridExtent, circleOffsets } from './layout.js';
 import { MATERIALS, meshStats, estimatePrint, formatDuration, findOverhangs, findThinWalls, bestFlatSide } from './analysis.js';
 import { toGray, MAX_SIDE, reliefRings } from './relief.js';
-import { parseModelFile, soupToManifold, writeOBJ, write3MF, writeGLB } from './formats.js';
+import { parseModelFile, soupToManifold, writeOBJ, write3MF, write3MFParts, writeGLB } from './formats.js';
 import { textToRings, FONTS } from './text.js';
 import { TEMPLATES, SHAPE_DEFAULTS } from './templates.js';
 
@@ -21,11 +21,26 @@ const $ = (id) => document.getElementById(id);
 const COLORS = ['#4f8ef7', '#ef5350', '#66bb6a', '#ffca28', '#ab47bc', '#ff7043', '#26c6da', '#9e9e9e'];
 const HOLE_COLOR = '#8fa1b8';
 const PLATES = [
-  { size: 180, label: '180 × 180 mm' },
-  { size: 220, label: '220 × 220 mm (Ender 3)' },
-  { size: 256, label: '256 × 256 mm (Bambu Lab)' },
-  { size: 300, label: '300 × 300 mm' },
+  { size: 180, h: 0, label: '180 × 180 mm' },
+  { size: 220, h: 250, label: '220 × 220 mm (Ender 3)' },
+  { size: 256, h: 256, label: '256 × 256 mm (Bambu Lab)' },
+  { size: 300, h: 0, label: '300 × 300 mm' },
 ];
+// The printer bed is [width (X), depth (Y), height (Z)] in mm. Height 0 means "not set".
+function normPlate(v) {
+  if (Number.isFinite(v)) v = [v, v, 0];
+  if (!Array.isArray(v)) return null;
+  const n = (x, lo, hi, d) => (Number.isFinite(Number(x)) ? Math.min(hi, Math.max(lo, Number(x))) : d);
+  const w = n(v[0], 20, 2000, NaN);
+  const d = n(v[1], 20, 2000, NaN);
+  if (!Number.isFinite(w) || !Number.isFinite(d)) return null;
+  const h = Number(v[2]) > 0 ? n(v[2], 5, 2000, 0) : 0;
+  return [Math.round(w * 10) / 10, Math.round(d * 10) / 10, Math.round(h * 10) / 10];
+}
+const hx = () => state.plate[0] / 2;
+const hy = () => state.plate[1] / 2;
+const offBed = (b, pad = 0.01) => b.min[0] < -hx() - pad || b.max[0] > hx() + pad || b.min[1] < -hy() - pad || b.max[1] > hy() + pad;
+const tooTall = (top) => state.plate[2] > 0 && top > state.plate[2] + 0.01;
 const SNAPS = [
   { v: 0, label: 'Off' },
   { v: 0.5, label: '0.5 mm' },
@@ -34,10 +49,12 @@ const SNAPS = [
   { v: 5, label: '5 mm' },
   { v: 10, label: '10 mm' },
 ];
-const SHAPE_ORDER = ['box', 'roundbox', 'cylinder', 'cone', 'sphere', 'pyramid', 'wedge', 'hexagon', 'ring', 'star', 'text'];
+const SHAPE_ORDER = ['box', 'roundbox', 'cylinder', 'cone', 'sphere', 'capsule', 'pyramid', 'wedge', 'hexagon', 'ring', 'donut', 'star', 'roundstar', 'heart', 'plus', 'arrow', 'gear', 'text'];
+const EXTRA_TYPES = ['mesh', 'relief', 'outline', 'cutter'];
 const SHAPE_LABELS = {
   box: 'Box', roundbox: 'Rounded box', cylinder: 'Cylinder', cone: 'Cone', sphere: 'Ball', text: 'Text',
   pyramid: 'Pyramid', wedge: 'Wedge', hexagon: 'Hexagon', ring: 'Ring', star: 'Star',
+  heart: 'Heart', arrow: 'Arrow', gear: 'Gear', donut: 'Donut', capsule: 'Capsule', plus: 'Plus', roundstar: 'Soft star',
 };
 const ICONS = {
   box: '<path d="M20 5l14 7v16l-14 7-14-7V12z"/><path d="M6 12l14 7 14-7M20 19v16"/>',
@@ -51,6 +68,13 @@ const ICONS = {
   hexagon: '<path d="M11 8h18l8 12-8 12H11L3 20z"/>',
   ring: '<circle cx="20" cy="20" r="14"/><circle cx="20" cy="20" r="6"/>',
   star: '<path d="M20 4l5 11 12 1-9 8 3 12-11-6-11 6 3-12-9-8 12-1z"/>',
+  roundstar: '<path d="M20 5c2 0 3 8 5 9s9 0 10 2-6 6-6 9 3 9 1 10-7-4-10-4-8 5-10 4 1-7 1-10-7-7-6-9 8-1 10-2 3-9 5-9z"/>',
+  heart: '<path d="M20 34C8 25 4 19 4 13a8 8 0 0 1 16-2 8 8 0 0 1 16 2c0 6-4 12-16 21z"/>',
+  arrow: '<path d="M4 16h19V8l13 12-13 12v-8H4z"/>',
+  gear: '<path d="M18 4h4l1 5 4 2 4-3 3 3-3 4 2 4 5 1v4l-5 1-2 4 3 4-3 3-4-3-4 2-1 5h-4l-1-5-4-2-4 3-3-3 3-4-2-4-5-1v-4l5-1 2-4-3-4 3-3 4 3 4-2z"/><circle cx="20" cy="20" r="5"/>',
+  donut: '<ellipse cx="20" cy="21" rx="15" ry="10"/><ellipse cx="20" cy="19" rx="6" ry="3"/>',
+  capsule: '<rect x="4" y="13" width="32" height="14" rx="7"/>',
+  plus: '<path d="M15 5h10v10h10v10H25v10H15V25H5V15h10z"/>',
 };
 const svg = (name) =>
   `<svg viewBox="0 0 40 40" style="fill:var(--icon-fill);stroke:var(--icon-stroke)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round">${ICONS[name]}</svg>`;
@@ -69,7 +93,7 @@ const state = {
   nextId: 1,
   nextMesh: 1,
   counters: {},
-  plate: 220,
+  plate: [220, 220, 250],
   snap: 1,
   mode: 'move',
   lockRatio: false,
@@ -105,6 +129,14 @@ const byId = (id) => state.objects.find((o) => o.id === id);
 const selected = () => state.objects.filter((o) => selection.has(o.id));
 const single = () => (selection.size === 1 ? byId([...selection][0]) : null);
 const activeObjects = () => state.objects.filter((o) => !o.hidden);
+const usesImage = (o) => o.type === 'relief' || (o.type === 'cutter' && o.cutFrom === 'relief');
+const nextGroupId = () => Math.max(0, ...state.objects.map((o) => o.group || 0)) + 1;
+/** All visible shapes in the same group as `id` (or just `id`). */
+function groupOf(id) {
+  const o = byId(id);
+  if (!o || !o.group) return [id];
+  return state.objects.filter((x) => x.group === o.group && !x.hidden && !x.locked).map((x) => x.id).concat(o.locked || o.hidden ? [id] : []);
+}
 // the selected shapes that can be changed (not locked, not hidden)
 const movable = () => selected().filter((o) => !o.locked && !o.hidden && views.get(o.id));
 const gizmoTarget = () => {
@@ -128,7 +160,7 @@ function getRings(o) {
 // ---------------------------------------------------------------------------------------------
 // Settings (saved on this computer) and colour themes for the 3D view
 const SETTINGS_KEY = 'ne-settings';
-const settings = { theme: 'system', autoUpdate: true, lastSeenVersion: null, material: 'pla', infill: 15, minWall: 0.8, overhang: 45 };
+const settings = { theme: 'system', autoUpdate: true, lastSeenVersion: null, material: 'pla', infill: 15, minWall: 0.8, overhang: 45, fitGap: 0.2, brimWidth: 5, snapGuides: true };
 try {
   Object.assign(settings, JSON.parse(localStorage.getItem(SETTINGS_KEY) || '{}'));
 } catch (_) {
@@ -216,25 +248,33 @@ function buildPlate() {
       if (c.material) c.material.dispose();
     });
   }
-  const s = state.plate;
+  const [pw, pd] = state.plate;
   plateGroup = new THREE.Group();
   const slab = new THREE.Mesh(
-    new THREE.PlaneGeometry(s, s),
+    new THREE.PlaneGeometry(pw, pd),
     new THREE.MeshStandardMaterial({ color: sceneTheme().slab, roughness: 1, metalness: 0 })
   );
   slab.position.z = -0.05;
   plateGroup.add(slab);
-  const grid = new THREE.GridHelper(s, Math.round(s / 10), sceneTheme().gridCenter, sceneTheme().grid);
-  grid.rotation.x = Math.PI / 2;
-  grid.position.z = 0.0;
-  grid.material.transparent = true;
-  grid.material.opacity = 0.9;
-  plateGroup.add(grid);
-  const h = s / 2;
+  // grid lines every 10 mm, measured out from the centre
+  const minor = [];
+  const major = [];
+  const ax = pw / 2;
+  const ay = pd / 2;
+  for (let x = 0; x <= ax + 1e-6; x += 10)
+    for (const sx of x ? [x, -x] : [0]) (x ? minor : major).push(new THREE.Vector3(sx, -ay, 0), new THREE.Vector3(sx, ay, 0));
+  for (let y = 0; y <= ay + 1e-6; y += 10)
+    for (const sy of y ? [y, -y] : [0]) (y ? minor : major).push(new THREE.Vector3(-ax, sy, 0), new THREE.Vector3(ax, sy, 0));
+  const lines = (pts, color) => {
+    const l = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({ color, transparent: true, opacity: 0.9 }));
+    plateGroup.add(l);
+  };
+  lines(minor, sceneTheme().grid);
+  lines(major, sceneTheme().gridCenter);
   const border = new THREE.LineLoop(
     new THREE.BufferGeometry().setFromPoints([
-      new THREE.Vector3(-h, -h, 0.02), new THREE.Vector3(h, -h, 0.02),
-      new THREE.Vector3(h, h, 0.02), new THREE.Vector3(-h, h, 0.02),
+      new THREE.Vector3(-ax, -ay, 0.02), new THREE.Vector3(ax, -ay, 0.02),
+      new THREE.Vector3(ax, ay, 0.02), new THREE.Vector3(-ax, ay, 0.02),
     ]),
     new THREE.LineBasicMaterial({ color: sceneTheme().border })
   );
@@ -260,7 +300,7 @@ const EDGE_HOLE = new THREE.LineBasicMaterial({ color: 0x5b6b80, transparent: tr
 const EDGE_SEL = new THREE.LineBasicMaterial({ color: 0x1f5fe0 });
 
 function geomKey(o) {
-  return [o.type, o.size.join(','), o.radius, o.wall, o.points, o.text, o.font, o.fontSize, o.meshKey, o.edgeStyle, o.edgeSize, o.edgeWhich, o.imgKey, o.threshold, o.invert].join('|');
+  return [o.type, o.size.join(','), o.radius, o.wall, o.points, o.text, o.font, o.fontSize, o.meshKey, o.edgeStyle, o.edgeSize, o.edgeWhich, o.imgKey, o.threshold, o.invert, o.hollow, o.openTop, o.drain, o.cutFrom, o.cutWall, o.rimWidth, o.rimHeight, o.pts && JSON.stringify(o.pts)].join('|');
 }
 
 function makeGeometry(buffers) {
@@ -467,7 +507,7 @@ function applyData(d, keepSelection) {
   selection.clear();
   state.name = d.name || 'My design';
   state.objects = d.objects.filter((o) => {
-    if (o.type === 'relief') {
+    if (usesImage(o)) {
       o.img = imageStore.get(o.imgKey);
       return !!o.img;
     }
@@ -478,11 +518,12 @@ function applyData(d, keepSelection) {
   state.nextId = d.nextId;
   state.nextMesh = d.nextMesh || 1;
   state.counters = d.counters || {};
-  if (d.plate && d.plate !== state.plate) {
-    state.plate = d.plate;
+  const np = normPlate(d.plate);
+  if (np && np.join() !== state.plate.join()) {
+    state.plate = np;
     buildPlate();
   }
-  $('plate').value = String(state.plate);
+  showPlateChoice();
   $('project-name').value = state.name;
   for (const o of state.objects) {
     syncView(o);
@@ -520,9 +561,8 @@ function findFreeSpot(o) {
     for (let ix = -ring; ix <= ring; ix++)
       for (let iy = -ring; iy <= ring; iy++)
         if (Math.max(Math.abs(ix), Math.abs(iy)) === ring) cands.push([ix * step, iy * step]);
-  const half = state.plate / 2;
   for (const [cx, cy] of cands) {
-    if (Math.abs(cx) + w / 2 > half || Math.abs(cy) + h / 2 > half) continue;
+    if (Math.abs(cx) + w / 2 > hx() || Math.abs(cy) + h / 2 > hy()) continue;
     const clash = others.some(
       (b) => cx - w / 2 < b.max.x + 2 && cx + w / 2 > b.min.x - 2 && cy - h / 2 < b.max.y + 2 && cy + h / 2 > b.min.y - 2
     );
@@ -553,7 +593,23 @@ function normalizeObject(o) {
     const ok = type === 'box' ? EDGE_WHICH_BOX : EDGE_WHICH_ROUND;
     out.edgeWhich = ok.includes(o.edgeWhich) ? o.edgeWhich : type === 'box' ? 'all' : 'topbottom';
   }
-  if (type === 'relief') {
+  if (o.group > 0) out.group = Math.round(o.group);
+  if (HOLLOW_SHAPES.includes(type) && o.hollow > 0) {
+    out.hollow = Math.min(50, Math.max(0.2, Number(o.hollow)));
+    if (o.openTop) out.openTop = true;
+    if (o.drain) out.drain = true;
+  }
+  if (type === 'outline' || (type === 'cutter' && o.cutFrom !== 'relief')) {
+    const pts = Array.isArray(o.pts) ? o.pts.filter((q) => Array.isArray(q) && Number.isFinite(q[0]) && Number.isFinite(q[1])).slice(0, 2000) : [];
+    out.pts = pts.length >= 3 ? pts.map(([x, y]) => [round3(x * 1000) / 1000, round3(y * 1000) / 1000]) : [[-0.5, -0.5], [0.5, -0.5], [0, 0.5]];
+  }
+  if (type === 'cutter') {
+    out.cutFrom = o.cutFrom === 'relief' ? 'relief' : 'outline';
+    out.cutWall = Number.isFinite(o.cutWall) ? Math.min(5, Math.max(0.4, o.cutWall)) : 1;
+    out.rimWidth = Number.isFinite(o.rimWidth) ? Math.min(20, Math.max(0, o.rimWidth)) : 4;
+    out.rimHeight = Number.isFinite(o.rimHeight) ? Math.min(20, Math.max(0.4, o.rimHeight)) : 2;
+  }
+  if (type === 'relief' || (type === 'cutter' && out.cutFrom === 'relief')) {
     out.img = o.img;
     out.imgKey = o.imgKey;
     out.threshold = Number.isFinite(o.threshold) ? Math.min(254, Math.max(1, Math.round(o.threshold))) : 128;
@@ -562,7 +618,8 @@ function normalizeObject(o) {
   }
   if (type === 'roundbox') out.radius = Number.isFinite(o.radius) ? Math.max(0.1, o.radius) : 4;
   if (type === 'ring') out.wall = Number.isFinite(o.wall) ? Math.max(0.1, o.wall) : 3;
-  if (type === 'star') out.points = Number.isFinite(o.points) ? Math.min(12, Math.max(3, Math.round(o.points))) : 5;
+  if (type === 'star' || type === 'roundstar') out.points = Number.isFinite(o.points) ? Math.min(12, Math.max(3, Math.round(o.points))) : 5;
+  if (type === 'gear') out.points = Number.isFinite(o.points) ? Math.min(60, Math.max(6, Math.round(o.points))) : 16;
   if (type === 'text') {
     out.text = String(o.text ?? 'Text').slice(0, 60);
     out.font = FONTS[o.font] ? o.font : 'sans';
@@ -631,13 +688,21 @@ function deleteSelected() {
   commit();
 }
 
+let regroupMap = new Map();
+function regroup(g) {
+  if (!regroupMap.has(g)) regroupMap.set(g, nextGroupId() + regroupMap.size);
+  return regroupMap.get(g);
+}
 function duplicateSelected() {
+  regroupMap = new Map();
   const list = selected().filter((o) => !o.hidden);
   if (!list.length) return notEditable();
   const copies = [];
   for (const o of list) {
     const c = { ...o, size: o.size.slice(), pos: [o.pos[0] + 10, o.pos[1] + 10, o.pos[2]], rot: o.rot.slice(), name: o.name + ' copy' };
     delete c.locked;
+    if (o.pts) c.pts = o.pts.map((q) => q.slice());
+    if (o.group) c.group = regroup(o.group);
     copies.push(addObject(c, { place: false }));
   }
   selection.clear();
@@ -754,7 +819,7 @@ function applyField(o, k, v) {
   if (a === 'size') {
     const i = Number(b);
     v = Math.max(0.1, v);
-    if (o.type === 'relief') {
+    if (usesImage(o)) {
       o.size[i] = v;
       if (o.lockAspect !== false && i < 2 && o.img) {
         const r = o.img.h / o.img.w;
@@ -774,7 +839,18 @@ function applyField(o, k, v) {
   } else if (a === 'wall') {
     o.wall = Math.max(0.1, v);
   } else if (a === 'points') {
-    o.points = Math.min(12, Math.max(3, Math.round(v)));
+    o.points = o.type === 'gear' ? Math.min(60, Math.max(6, Math.round(v))) : Math.min(12, Math.max(3, Math.round(v)));
+  } else if (a === 'hollow') {
+    o.hollow = Math.min(50, Math.max(0.2, v));
+  } else if (a === 'openTop' || a === 'drain') {
+    if (v) o[a] = true;
+    else delete o[a];
+  } else if (a === 'cutWall') {
+    o.cutWall = Math.min(5, Math.max(0.4, v));
+  } else if (a === 'rimWidth') {
+    o.rimWidth = Math.min(20, Math.max(0, v));
+  } else if (a === 'rimHeight') {
+    o.rimHeight = Math.min(20, Math.max(0.4, v));
   } else if (a === 'fontSize') {
     o.fontSize = Math.max(1, v);
   } else if (a === 'text') {
@@ -819,7 +895,7 @@ function onSelectionChanged() {
   for (const o of state.objects) applyObjectSelectionStyle(o);
   const mv = movable();
   group = null;
-  if (state.mode === 'measure') {
+  if (state.mode === 'measure' || state.mode === 'draw' || state.mode === 'points') {
     tc.detach();
   } else if (mv.length === 1) {
     tc.attach(views.get(mv[0].id).mesh);
@@ -845,10 +921,12 @@ function applySnap() {
 }
 
 function setToolMode(mode) {
+  if (state.mode === 'draw' && mode !== 'draw') clearDraw();
+  if (state.mode === 'points' && mode !== 'points') stopEditPoints();
   state.mode = mode;
   document.querySelectorAll('#mode-bar button').forEach((b) => b.classList.toggle('active', b.dataset.mode === mode));
   clearMeasure();
-  canvas.style.cursor = mode === 'measure' ? 'crosshair' : '';
+  canvas.style.cursor = mode === 'measure' || mode === 'draw' ? 'crosshair' : '';
   onSelectionChanged();
   if (tc.object && MODE_TO_GIZMO[mode]) tc.setMode(MODE_TO_GIZMO[mode]);
   updateStatus();
@@ -988,8 +1066,15 @@ canvas.addEventListener(
     // Let the gizmo handle its own coloured handles. The little centre handle of the Move gizmo sits on top
     // of the shape itself, so there we treat the press as "grab the shape" instead.
     if (tc.axis && !(state.mode === 'move' && tc.axis === 'XYZ')) return;
-    if (state.mode === 'measure') {
+    if (state.mode === 'measure' || state.mode === 'draw') {
       measureDown = { x: e.clientX, y: e.clientY };
+      return;
+    }
+    if (state.mode === 'points') {
+      if (pointsDown(e)) {
+        e.stopImmediatePropagation();
+        return;
+      }
       return;
     }
     downPoint = { x: e.clientX, y: e.clientY, id: pickId(e), additive: e.shiftKey || e.ctrlKey || e.metaKey };
@@ -1002,15 +1087,16 @@ canvas.addEventListener(
       return;
     }
     if (additive) {
-      if (selection.has(id)) selection.delete(id);
-      else selection.add(id);
+      const ids = groupOf(id);
+      if (selection.has(id)) ids.forEach((g) => selection.delete(g));
+      else ids.forEach((g) => selection.add(g));
       onSelectionChanged();
       downPoint.handled = true;
       return;
     }
     if (!selection.has(id)) {
       selection.clear();
-      selection.add(id);
+      for (const g of groupOf(id)) selection.add(g);
       onSelectionChanged();
     }
     if (state.mode === 'move' && !byId(id).locked) {
@@ -1022,6 +1108,7 @@ canvas.addEventListener(
           plane, start: p.clone(), moved: false, sx: e.clientX, sy: e.clientY,
           origins: new Map(movable().map((s) => [s.id, s.pos.slice()])),
         };
+        startGuides(drag);
         orbit.enabled = false;
         canvas.setPointerCapture(e.pointerId);
         e.stopImmediatePropagation(); // keep the gizmo and the camera out of this drag
@@ -1032,6 +1119,8 @@ canvas.addEventListener(
 );
 
 canvas.addEventListener('pointermove', (e) => {
+  if (state.mode === 'draw') return drawHover(e);
+  if (ptDrag) return pointsMove(e);
   if (!drag) return;
   if (!drag.moved && Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < 4) return;
   setRay(e);
@@ -1043,8 +1132,9 @@ canvas.addEventListener('pointermove', (e) => {
   const lead = byId([...drag.origins.keys()][0]);
   const leadOrigin = drag.origins.get(lead.id);
   // snap the dragged group by how far the first shape moved, so everything stays in formation
-  const dx = q(leadOrigin[0] + (p.x - drag.start.x)) - leadOrigin[0];
-  const dy = q(leadOrigin[1] + (p.y - drag.start.y)) - leadOrigin[1];
+  let dx = q(leadOrigin[0] + (p.x - drag.start.x)) - leadOrigin[0];
+  let dy = q(leadOrigin[1] + (p.y - drag.start.y)) - leadOrigin[1];
+  [dx, dy] = guideSnap(drag, p.x - drag.start.x, p.y - drag.start.y, dx, dy);
   for (const [id, origin] of drag.origins) {
     const o = byId(id);
     o.pos = [round3(origin[0] + dx), round3(origin[1] + dy), origin[2]];
@@ -1058,13 +1148,15 @@ canvas.addEventListener('pointermove', (e) => {
 
 function endPointer(e) {
   if (measureDown) {
-    if (Math.hypot(e.clientX - measureDown.x, e.clientY - measureDown.y) < 4) measureClick(e);
+    if (Math.hypot(e.clientX - measureDown.x, e.clientY - measureDown.y) < 4) (state.mode === 'draw' ? drawClick : measureClick)(e);
     measureDown = null;
     return;
   }
+  if (ptDrag) return pointsUp();
   if (drag) {
     const moved = drag.moved;
     drag = null;
+    clearGuides();
     orbit.enabled = true;
     if (moved) commit();
   }
@@ -1084,7 +1176,7 @@ canvas.addEventListener('pointercancel', endPointer);
 // Camera
 // ---------------------------------------------------------------------------------------------
 function setCameraView(name) {
-  const s = state.plate;
+  const s = Math.max(state.plate[0], state.plate[1]);
   let dir;
   let target = new THREE.Vector3(0, 0, 10);
   let dist = s * 1.9;
@@ -1145,6 +1237,10 @@ function renderInspector() {
           <button data-act="lock" title="Stop these shapes being moved or changed by accident">Lock</button>
           <button data-act="hide" title="Hide these from the view and from the export">Hide</button>
           <button data-act="flat" title="Turn the group so its flattest side sits on the plate">Lay flat</button>
+          <button data-act="group" title="Keep these together, so one click picks them all (Ctrl+G)">Group</button>
+          <button data-act="ungroup" title="Split the group back into separate shapes (Ctrl+Shift+G)">Ungroup</button>
+          <button data-act="cut" title="Cut them in two, for models too big for your printer">Cut in half…</button>
+          <button data-act="brim" title="Add a thin wider foot so it sticks to the plate">Add brim</button>
           <button class="danger" data-act="delete" style="grid-column:1/-1">Delete</button>
         </div>
         <p class="help-line">Combine turns the shapes into one piece (holes cut away what they overlap). Handy before you export, or to resize a finished part as one.</p>
@@ -1177,6 +1273,16 @@ function renderInspector() {
         .join('')}</select></div>
       ${numField('Letter size (mm)', 'fontSize', o.fontSize, { min: 1 })}
       ${numField('Thickness (mm)', 'size.2', o.size[2], { step: 0.5, min: 0.1 })}`;
+  } else if (o.type === 'cutter') {
+    sizeHtml = `
+      ${numField('Width (X)', 'size.0', o.size[0], { step: 1, min: 0.1 })}
+      ${numField('Depth (Y)', 'size.1', o.size[1], { step: 1, min: 0.1 })}
+      ${numField('Height (mm)', 'size.2', o.size[2], { step: 1, min: 0.1 })}
+      ${numField('Blade thickness', 'cutWall', o.cutWall ?? 1, { step: 0.2, min: 0.4 })}
+      ${numField('Rim width', 'rimWidth', o.rimWidth ?? 4, { step: 0.5, min: 0 })}
+      ${numField('Rim height', 'rimHeight', o.rimHeight ?? 2, { step: 0.5, min: 0.4 })}
+      ${o.cutFrom === 'relief' ? `<div class="field wide"><label>Dark / light cut-off</label><input type="range" data-k="threshold" min="1" max="254" value="${o.threshold ?? 128}"></div>` : ''}
+      <p class="help-line">Print it with the wide rim flat on the plate. A blade of about 1 mm cuts well and stays strong.</p>`;
   } else if (o.type === 'relief') {
     sizeHtml = `
       ${numField('Width (X)', 'size.0', o.size[0], { step: 1, min: 0.1 })}
@@ -1193,8 +1299,11 @@ function renderInspector() {
       <label class="check"><input type="checkbox" id="lock-ratio" ${state.lockRatio ? 'checked' : ''}> Keep proportions</label>
       ${o.type === 'roundbox' ? numField('Corner roundness', 'radius', o.radius ?? 4, { step: 1, min: 0.1 }) : ''}
       ${o.type === 'ring' ? numField('Wall thickness', 'wall', o.wall ?? 3, { step: 0.5, min: 0.1 }) : ''}
-      ${o.type === 'star' ? numField('Points', 'points', o.points ?? 5, { step: 1, min: 3 }) : ''}`;
+      ${o.type === 'star' || o.type === 'roundstar' ? numField('Points', 'points', o.points ?? 5, { step: 1, min: 3 }) : ''}
+      ${o.type === 'gear' ? numField('Teeth', 'points', o.points ?? 16, { step: 1, min: 6 }) : ''}
+      ${o.type === 'outline' ? '<div class="btn-row" style="margin-top:6px"><button data-act="editpts" title="Drag the dots to change the outline">Edit points</button><button data-act="cutter" title="Turn this outline into a cookie cutter">Make cookie cutter</button></div>' : ''}`;
   }
+  if (o.type === 'relief') sizeHtml += '<div class="btn-row" style="margin-top:6px"><button data-act="cutter" title="Turn the outline of this picture into a cookie cutter">Make cookie cutter</button></div>';
   body.innerHTML = `
     <input class="name-input" data-k="name" value="${esc(o.name)}" spellcheck="false" aria-label="Shape name">
     <div class="section">
@@ -1207,6 +1316,7 @@ function renderInspector() {
     ${isHole ? '' : `<div class="section"><div class="title">Colour</div><div class="swatches">${swatches}</div></div>`}
     <div class="section"><div class="title">Size</div>${sizeHtml}</div>
     ${edgeHtml(o)}
+    ${hollowHtml(o)}
     <div class="section">
       <div class="title">Turn it</div>
       <div class="btn-row three">
@@ -1231,12 +1341,37 @@ function renderInspector() {
         <button data-act="duplicate">Duplicate</button>
         <button data-act="copies" title="Make several copies in a row or grid">Make copies…</button>
         <button data-act="flat" title="Turn it so its flattest side sits on the plate">Lay flat</button>
+        <button data-act="cut" title="Cut it in two, for models too big for your printer">Cut in half…</button>
+        <button data-act="brim" title="Add a thin wider foot so it sticks to the plate">Add brim</button>
         <button data-act="lock" title="Stop it being moved or changed by accident">Lock</button>
         <button data-act="hide" title="Hide it from the view and from the export">Hide</button>
         <button class="danger" data-act="delete">Delete</button>
       </div>
     </div>
+    ${o.type === 'text' ? '' : fitHtml()}
+    ${o.group ? '<div class="section"><p class="help-line" style="margin-top:0">This shape is part of a group. Clicking it in the view picks the whole group; pick it in <b>Your shapes</b> to change it on its own.</p><div class="btn-row"><button data-act="ungroup">Ungroup</button></div></div>' : ''}
     ${mirrorHtml()}`;
+}
+
+function hollowHtml(o) {
+  if (!HOLLOW_SHAPES.includes(o.type) || o.mode === 'hole') return '';
+  if (!o.hollow) return `<div class="section"><div class="title">Hollow</div>
+    <div class="btn-row"><button data-act="hollow" title="Make it a shell to save plastic and time">Hollow it out</button></div></div>`;
+  const tooThick = o.hollow > maxHollow(o);
+  return `<div class="section"><div class="title">Hollow</div>
+    ${numField('Wall (mm)', 'hollow', o.hollow, { step: 0.4, min: 0.2 })}
+    <label class="check"><input type="checkbox" data-k="openTop" ${o.openTop ? 'checked' : ''}> Open top (like a cup or pot)</label>
+    <label class="check"><input type="checkbox" data-k="drain" ${o.drain ? 'checked' : ''}> Small hole in the bottom</label>
+    ${tooThick ? '<p class="help-line warn-line">Too small to hollow with walls this thick, so it stays solid. Use a thinner wall.</p>' : ''}
+    ${o.hollow < 0.8 ? '<p class="help-line warn-line">Walls under 0.8 mm may not print well.</p>' : ''}
+    <div class="btn-row"><button data-act="unhollow">Make solid again</button></div></div>`;
+}
+
+function fitHtml() {
+  const g = settings.fitGap;
+  return `<div class="section"><div class="title">Fit</div>
+    <div class="btn-row"><button data-fit="1" title="Add ${g} mm on each side">${g} mm bigger</button><button data-fit="-1" title="Take ${g} mm off each side">${g} mm smaller</button></div>
+    <p class="help-line">For parts that slot together: make holes a little bigger, or pegs a little smaller, so they fit after printing.</p></div>`;
 }
 
 function mirrorHtml() {
@@ -1338,6 +1473,15 @@ $('inspector-body').addEventListener('click', (e) => {
   else if (btn.dataset.align) alignSelected(...btn.dataset.align.split(':'));
   else if (btn.dataset.distribute) distributeSelected(btn.dataset.distribute);
   else if (btn.dataset.edge && o) setEdge(o, btn.dataset.edge);
+  else if (btn.dataset.act === 'group') groupSelected();
+  else if (btn.dataset.act === 'ungroup') ungroupSelected();
+  else if (btn.dataset.act === 'cut') openCut();
+  else if (btn.dataset.act === 'brim') addBrim();
+  else if (btn.dataset.act === 'hollow' && o) setHollow(o, true);
+  else if (btn.dataset.act === 'unhollow' && o) setHollow(o, false);
+  else if (btn.dataset.fit && o) fitGap(o, Number(btn.dataset.fit));
+  else if (btn.dataset.act === 'cutter' && o) makeCutter(o);
+  else if (btn.dataset.act === 'editpts' && o) startEditPoints(o);
 });
 
 // ---------------------------------------------------------------------------------------------
@@ -1350,9 +1494,11 @@ function renderObjectList() {
     el.innerHTML = '<p class="help-line" style="margin:0">Nothing here yet. Add a shape above.</p>';
     return;
   }
+  const seen = new Set();
   el.innerHTML = state.objects
     .map(
-      (o) => `<div class="obj-row ${selection.has(o.id) ? 'sel' : ''} ${o.hidden ? 'dim' : ''}" data-id="${o.id}">
+      (o) => (o.group && !seen.has(o.group) && seen.add(o.group) ? `<div class="grp-row" data-group="${o.group}">&#x25BE; Group ${o.group}</div>` : '') +
+        `<div class="obj-row ${o.group ? 'in-grp' : ''} ${selection.has(o.id) ? 'sel' : ''} ${o.hidden ? 'dim' : ''}" data-id="${o.id}">
         <button class="ico" data-tog="hidden" title="${o.hidden ? 'Show this shape' : 'Hide this shape'}" aria-label="${o.hidden ? 'Show' : 'Hide'} ${esc(o.name)}">${o.hidden ? '&#x25CB;' : '&#x25C9;'}</button>
         <button class="ico" data-tog="locked" title="${o.locked ? 'Unlock this shape' : 'Lock this shape'}" aria-label="${o.locked ? 'Unlock' : 'Lock'} ${esc(o.name)}">${o.locked ? '&#x1F512;' : '&#x1F513;'}</button>
         <span class="nm"><i style="background:${o.mode === 'hole' ? HOLE_COLOR : o.color}"></i>${esc(o.name)}${o.mode === 'hole' ? ' (hole)' : ''}</span>
@@ -1381,6 +1527,12 @@ function setFlag(ids, key, on) {
 
 function buildExtras() {
   $('object-list').addEventListener('click', (e) => {
+    const gr = e.target.closest('.grp-row');
+    if (gr) {
+      selection.clear();
+      state.objects.filter((x) => x.group === Number(gr.dataset.group) && !x.hidden).forEach((x) => selection.add(x.id));
+      return onSelectionChanged();
+    }
     const row = e.target.closest('.obj-row');
     if (!row) return;
     const id = Number(row.dataset.id);
@@ -1407,8 +1559,25 @@ function buildExtras() {
     if (e.target === $('check-dialog')) $('check-dialog').hidden = true;
   });
   $('overlay-clear').onclick = clearOverlay;
+  $('points-done').onclick = () => setToolMode('move');
   $('copies-cancel').onclick = () => ($('copies-dialog').hidden = true);
   $('copies-ok').onclick = makeCopies;
+  document.querySelectorAll('[data-copies]').forEach((b) => (b.onclick = () => setCopiesMode(b.dataset.copies)));
+  $('cut-cancel').onclick = closeCut;
+  $('cut-ok').onclick = doCut;
+  document.querySelectorAll('[data-cutaxis]').forEach((b) => (b.onclick = () => setCutAxis(b.dataset.cutaxis)));
+  $('cut-at').oninput = () => {
+    $('cut-num').value = $('cut-at').value;
+    drawCutPlane();
+  };
+  $('cut-num').onchange = () => {
+    $('cut-at').value = $('cut-num').value;
+    drawCutPlane();
+  };
+  canvas.addEventListener('dblclick', (e) => {
+    if (state.mode === 'draw') finishDraw();
+    else if (state.mode === 'points') pointsDouble(e);
+  });
   $('copies-dialog').addEventListener('click', (e) => {
     if (e.target === $('copies-dialog')) $('copies-dialog').hidden = true;
   });
@@ -1462,6 +1631,7 @@ function openCopies() {
   $('copies-across').focus();
 }
 function makeCopies() {
+  if (copiesMode === 'circle') return makeCircleCopies();
   const list = movable();
   const nx = Math.min(20, Math.max(1, Math.round(parseFloat($('copies-across').value) || 1)));
   const ny = Math.min(20, Math.max(1, Math.round(parseFloat($('copies-back').value) || 1)));
@@ -1476,19 +1646,23 @@ function makeCopies() {
   const ext = gridExtent({ countX: nx, countY: ny, gap, size });
   $('copies-dialog').hidden = true;
   const all = new Set(list.map((o) => o.id));
-  for (const [dx, dy] of offsets)
+  for (const [dx, dy] of offsets) {
+    regroupMap = new Map();
     for (const o of list) {
       const c = { ...o, size: o.size.slice(), pos: [round3(o.pos[0] + dx), round3(o.pos[1] + dy), o.pos[2]], rot: o.rot.slice() };
       delete c.locked;
+      if (o.pts) c.pts = o.pts.map((q) => q.slice());
+      if (o.group) c.group = regroup(o.group);
       addObject(c, { place: false });
       all.add(c.id);
     }
+  }
   selection.clear();
   all.forEach((id) => selection.add(id));
   onSelectionChanged();
   scheduleCuts();
   commit();
-  const over = ext[0] > state.plate || ext[1] > state.plate;
+  const over = ext[0] > state.plate[0] || ext[1] > state.plate[1];
   toast(over ? 'Copies made, but they are bigger than your printer bed. Use fewer or a smaller gap.' : `Made ${offsets.length * list.length} cop${offsets.length * list.length === 1 ? 'y' : 'ies'}.`);
 }
 
@@ -1616,7 +1790,7 @@ function measureClick(e) {
     }
   } else {
     const q = new THREE.Vector3();
-    if (raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), q) && Math.abs(q.x) <= state.plate / 2 && Math.abs(q.y) <= state.plate / 2) p = q;
+    if (raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), 0), q) && Math.abs(q.x) <= hx() && Math.abs(q.y) <= hy()) p = q;
   }
   if (!p) return;
   if (measurePts.length >= 2) clearMeasure();
@@ -1709,13 +1883,12 @@ function openPrintCheck() {
     }
     const { positions, indices } = toBuffers(res);
     const parts = res.decompose();
-    const half = state.plate / 2 + 0.01;
     let floating = 0, outside = 0, below = 0, tiny = 0;
     for (const pt of parts) {
       const b = pt.boundingBox();
       if (b.min[2] > 0.05) floating++;
       else if (b.min[2] < -0.05) below++;
-      if (b.min[0] < -half || b.max[0] > half || b.min[1] < -half || b.max[1] > half) outside++;
+      if (offBed(b)) outside++;
       if (Math.max(b.max[0] - b.min[0], b.max[1] - b.min[1], b.max[2] - b.min[2]) < 3 || pt.volume() < 5) tiny++;
       pt.delete();
     }
@@ -1733,6 +1906,7 @@ function openPrintCheck() {
     item(!floating, floating ? `${floating} piece${floating > 1 ? 's are' : ' is'} floating above the plate. Use <b>Drop to plate</b> on ${floating > 1 ? 'them' : 'it'}.` : 'Everything sits on the plate.');
     if (below) item(false, `${below} piece${below > 1 ? 's go' : ' goes'} below the plate. Use <b>Drop to plate</b>.`);
     item(!outside, outside ? `${outside} piece${outside > 1 ? 's stick' : ' sticks'} out past the printer bed.` : 'Everything fits on the printer bed.');
+    if (tooTall(bb.max[2])) item(false, `It is ${bb.max[2].toFixed(0)} mm tall, but your printer can only print ${state.plate[2]} mm high. Make it shorter or lay it down.`);
     item(!tiny, tiny ? `${tiny} tiny piece${tiny > 1 ? 's' : ''} (under 3 mm). ${tiny > 1 ? 'They' : 'It'} may not print or may come off the plate. Did a shape get left behind?` : 'No tiny stray pieces.');
     item(!thin.triangles.length, thin.triangles.length ? `Some walls are thinner than ${settings.minWall} mm (about ${Math.round(thin.area)} mm² of surface). They may not print well. Make them thicker.` : `No walls thinner than ${settings.minWall} mm.`);
     item(!over.triangles.length, over.triangles.length ? `Some parts hang out over nothing (about ${Math.round(over.area)} mm²). Your slicer may need to add supports, or try <b>Lay flat</b>.` : 'No big overhangs. It should print without supports.');
@@ -1781,7 +1955,7 @@ async function importImage(name, bytes) {
   try {
     toast(`Reading ${name}…`);
     const img = await decodeImage(name, bytes);
-    const long = Math.min(60, state.plate * 0.8);
+    const long = Math.min(60, Math.min(state.plate[0], state.plate[1]) * 0.8);
     const size = img.w >= img.h ? [long, round3((long * img.h) / img.w), 3] : [round3((long * img.w) / img.h), long, 3];
     const imgKey = state.nextMesh++;
     imageStore.set(imgKey, img);
@@ -1805,6 +1979,538 @@ async function importImage(name, bytes) {
   } catch (err) {
     window.alert('Sorry, that picture could not be read. Try a PNG or JPG image.');
   }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 1.2.0: groups, snap guides, circle copies, hollow, fit, brim, cut in half, drawing, cookie cutters
+// ---------------------------------------------------------------------------------------------
+function groupSelected() {
+  const list = movable();
+  if (list.length < 2) return toast('Pick 2 or more shapes to group them (hold Shift and click).');
+  const g = nextGroupId();
+  list.forEach((o) => (o.group = g));
+  onSelectionChanged();
+  commit();
+  toast(`Grouped ${list.length} shapes. Clicking any of them now picks the whole group.`);
+}
+function ungroupSelected() {
+  const list = selected().filter((o) => o.group);
+  if (!list.length) return toast('Nothing to ungroup. Those shapes are not in a group.');
+  const groups = new Set(list.map((o) => o.group));
+  state.objects.forEach((o) => groups.has(o.group) && delete o.group);
+  onSelectionChanged();
+  commit();
+  toast('Ungrouped. Each shape can be picked on its own again.');
+}
+
+// ----- snap guides while dragging: line up edges and centres with other shapes and the plate
+let guideObj = null;
+function startGuides(d) {
+  if (!settings.snapGuides) return;
+  const box = new THREE.Box3();
+  for (const id of d.origins.keys()) box.union(worldBox(byId(id)));
+  d.gBox = box;
+  d.gOthers = activeObjects()
+    .filter((o) => !d.origins.has(o.id) && views.get(o.id))
+    .map((o) => worldBox(o));
+  d.gOthers.push(new THREE.Box3(new THREE.Vector3(-hx(), -hy(), 0), new THREE.Vector3(hx(), hy(), 0)));
+}
+function guideSnap(d, rawDx, rawDy, dx, dy) {
+  if (!d.gBox) return [dx, dy];
+  const th = camera.position.distanceTo(orbit.target) * 0.012;
+  const lines = [];
+  const out = [dx, dy];
+  ['x', 'y'].forEach((ax, i) => {
+    const raw = i ? rawDy : rawDx;
+    const mv = [d.gBox.min[ax], (d.gBox.min[ax] + d.gBox.max[ax]) / 2, d.gBox.max[ax]].map((v) => v + raw);
+    let best = null;
+    for (const b of d.gOthers) {
+      const ov = [b.min[ax], (b.min[ax] + b.max[ax]) / 2, b.max[ax]];
+      for (const m of mv)
+        for (const v of ov) {
+          const diff = v - m;
+          if (Math.abs(diff) < th && (!best || Math.abs(diff) < Math.abs(best.diff))) best = { diff, v, b };
+        }
+    }
+    if (best) {
+      out[i] = raw + best.diff;
+      lines.push({ ax, v: best.v, b: best.b });
+    }
+  });
+  clearGuides();
+  if (lines.length) {
+    const pts = [];
+    const moved = d.gBox.clone().translate(new THREE.Vector3(out[0], out[1], 0));
+    for (const { ax, v, b } of lines) {
+      const o = ax === 'x' ? 'y' : 'x';
+      const lo = Math.min(moved.min[o], b.min[o]) - 6;
+      const hi = Math.max(moved.max[o], b.max[o]) + 6;
+      const z = 0.15;
+      if (ax === 'x') pts.push(new THREE.Vector3(v, lo, z), new THREE.Vector3(v, hi, z));
+      else pts.push(new THREE.Vector3(lo, v, z), new THREE.Vector3(hi, v, z));
+    }
+    guideObj = new THREE.LineSegments(
+      new THREE.BufferGeometry().setFromPoints(pts),
+      new THREE.LineBasicMaterial({ color: 0xff2d95, depthTest: false })
+    );
+    guideObj.renderOrder = 30;
+    scene.add(guideObj);
+  }
+  return out;
+}
+function clearGuides() {
+  if (!guideObj) return;
+  scene.remove(guideObj);
+  guideObj.geometry.dispose();
+  guideObj = null;
+  render();
+}
+
+// ----- copies around a circle
+let copiesMode = 'grid';
+function setCopiesMode(m) {
+  copiesMode = m;
+  document.querySelectorAll('[data-copies]').forEach((b) => b.classList.toggle('active', b.dataset.copies === m));
+  $('copies-grid').hidden = m !== 'grid';
+  $('copies-circle').hidden = m !== 'circle';
+}
+function makeCircleCopies() {
+  const list = movable();
+  if (!list.length) return;
+  const n = Math.min(72, Math.max(2, Math.round(parseFloat($('circle-count').value) || 2)));
+  const radius = Math.max(1, parseFloat($('circle-radius').value) || 30);
+  const face = $('circle-face').checked;
+  if (n * list.length > 200) return toast('That would make too many shapes (over 200). Try fewer copies.');
+  const box = new THREE.Box3();
+  list.forEach((o) => box.union(worldBox(o)));
+  const c = box.getCenter(new THREE.Vector3());
+  const cx = c.x - radius;
+  const cy = c.y;
+  $('copies-dialog').hidden = true;
+  const all = new Set(list.map((o) => o.id));
+  for (const { dx, dy, angle } of circleOffsets({ count: n, radius })) {
+    regroupMap = new Map();
+    const a = rad(angle);
+    for (const o of list) {
+      const copy = { ...o, size: o.size.slice(), rot: o.rot.slice() };
+      delete copy.locked;
+      if (o.pts) copy.pts = o.pts.map((q) => q.slice());
+      if (o.group) copy.group = regroup(o.group);
+      if (face) {
+        const px = o.pos[0] - cx;
+        const py = o.pos[1] - cy;
+        copy.pos = [round3(cx + px * Math.cos(a) - py * Math.sin(a)), round3(cy + px * Math.sin(a) + py * Math.cos(a)), o.pos[2]];
+        let z = o.rot[2] + angle;
+        z = ((((z + 180) % 360) + 360) % 360) - 180;
+        copy.rot[2] = round3(z);
+      } else copy.pos = [round3(o.pos[0] + dx), round3(o.pos[1] + dy), o.pos[2]];
+      addObject(copy, { place: false });
+      all.add(copy.id);
+    }
+  }
+  selection.clear();
+  all.forEach((id) => selection.add(id));
+  onSelectionChanged();
+  scheduleCuts();
+  commit();
+  const b = new THREE.Box3();
+  selected().forEach((o) => b.union(worldBox(o)));
+  const over = offBed({ min: [b.min.x, b.min.y], max: [b.max.x, b.max.y] });
+  toast(over ? 'Copies made, but some stick out past your printer bed. Try a smaller circle.' : `Made ${(n - 1) * list.length} copies around a circle.`);
+}
+
+// ----- hollow, fit gap, brim
+function setHollow(o, on) {
+  if (on) {
+    const most = maxHollow(o);
+    if (most < 0.8) return toast('This shape is too small to hollow out.');
+    o.hollow = Math.min(2, round3(most));
+    touch(o);
+    renderInspector();
+    commit();
+    toast(`Hollowed out with ${o.hollow} mm walls. Tick "Open top" for a cup or pot.`);
+  } else {
+    delete o.hollow;
+    delete o.openTop;
+    delete o.drain;
+    touch(o);
+    renderInspector();
+    commit();
+  }
+}
+function fitGap(o, sign) {
+  if (o.locked) return notEditable();
+  const g = settings.fitGap;
+  o.size[0] = Math.max(0.1, round3(o.size[0] + sign * 2 * g));
+  o.size[1] = Math.max(0.1, round3(o.size[1] + sign * 2 * g));
+  touch(o);
+  commit();
+  toast(`${sign > 0 ? 'Added' : 'Took off'} ${g} mm on each side. It is now ${o.size[0]} × ${o.size[1]} mm.`);
+}
+function storeMesh(b) {
+  b.meshKey = state.nextMesh++;
+  meshStore.set(b.meshKey, b.mesh);
+  return b;
+}
+function addBrim() {
+  const list = movable();
+  if (!list.length) return notEditable();
+  const res = buildResult(M, list, getRings);
+  if (!res || res.isEmpty()) {
+    if (res) res.delete();
+    return toast('Nothing solid to add a brim to.');
+  }
+  const brim = makeBrim(M, res, { width: settings.brimWidth });
+  res.delete();
+  if (!brim) return toast('This does not touch the plate, so a brim would not help. Use Drop to plate first.');
+  const b = storeMesh(bakeOne(brim, { name: 'Brim', mode: 'solid', color: list.find((o) => o.mode !== 'hole')?.color || COLORS[0] }));
+  brim.delete();
+  addObject(b, { place: false });
+  scheduleCuts();
+  updateStatus();
+  render();
+  commit();
+  toast(`Added a ${settings.brimWidth} mm brim. It is a separate shape called "Brim", so you can delete it, or snap it off after printing.`);
+}
+
+// ----- cut in half
+let cutState = null;
+let cutPlane = null;
+function openCut() {
+  const list = movable();
+  if (!list.length) return notEditable();
+  const box = new THREE.Box3();
+  list.forEach((o) => box.union(worldBox(o)));
+  cutState = { ids: list.map((o) => o.id), box, axis: 'z' };
+  $('cut-dialog').hidden = false;
+  // start with the direction that is too big for the printer, if any; otherwise cut across the height
+  const s = box.getSize(new THREE.Vector3());
+  setCutAxis(s.x > state.plate[0] ? 'x' : s.y > state.plate[1] ? 'y' : 'z');
+}
+function setCutAxis(a) {
+  if (!cutState) return;
+  cutState.axis = a;
+  document.querySelectorAll('[data-cutaxis]').forEach((b) => b.classList.toggle('active', b.dataset.cutaxis === a));
+  const lo = cutState.box.min[a];
+  const hi = cutState.box.max[a];
+  for (const el of [$('cut-at'), $('cut-num')]) {
+    el.min = round3(lo + 0.5);
+    el.max = round3(hi - 0.5);
+    el.step = 0.5;
+    el.value = round3((lo + hi) / 2);
+  }
+  drawCutPlane();
+}
+function drawCutPlane() {
+  if (cutPlane) {
+    scene.remove(cutPlane);
+    cutPlane.traverse((x) => x.geometry && x.geometry.dispose());
+  }
+  const b = cutState.box;
+  const a = cutState.axis;
+  const at = parseFloat($('cut-at').value);
+  const s = b.getSize(new THREE.Vector3()).addScalar(16);
+  const c = b.getCenter(new THREE.Vector3());
+  let g;
+  if (a === 'z') g = new THREE.PlaneGeometry(s.x, s.y);
+  else if (a === 'x') g = new THREE.PlaneGeometry(s.z, s.y).rotateY(Math.PI / 2);
+  else g = new THREE.PlaneGeometry(s.x, s.z).rotateX(Math.PI / 2);
+  cutPlane = new THREE.Mesh(g, new THREE.MeshBasicMaterial({ color: 0xff3d00, transparent: true, opacity: 0.28, side: THREE.DoubleSide, depthWrite: false }));
+  const edge = new THREE.LineSegments(new THREE.EdgesGeometry(g), new THREE.LineBasicMaterial({ color: 0xff3d00, depthTest: false }));
+  edge.renderOrder = 26;
+  cutPlane.add(edge);
+  cutPlane.position.copy(c);
+  cutPlane.position[a] = at;
+  cutPlane.renderOrder = 25;
+  scene.add(cutPlane);
+  render();
+}
+function closeCut() {
+  $('cut-dialog').hidden = true;
+  if (cutPlane) {
+    scene.remove(cutPlane);
+    cutPlane.geometry.dispose();
+    cutPlane = null;
+  }
+  cutState = null;
+  render();
+}
+function doCut() {
+  if (!cutState) return;
+  const list = cutState.ids.map(byId).filter(Boolean);
+  const at = parseFloat($('cut-num').value);
+  const res = buildResult(M, list, getRings);
+  if (!res || res.isEmpty()) {
+    if (res) res.delete();
+    return toast('Nothing solid to cut.');
+  }
+  const wantPins = $('cut-pins').checked;
+  const r = cutInHalf(M, res, cutState.axis, at, { pins: wantPins });
+  res.delete();
+  if (!r) return toast('That cut line misses the model. Move the slider so the orange plane goes through it.');
+  const base = list.length === 1 ? list[0].name : 'Model';
+  const color = list.find((o) => o.mode !== 'hole')?.color || COLORS[0];
+  closeCut();
+  for (const o of list) {
+    removeView(o.id);
+    state.objects = state.objects.filter((x) => x.id !== o.id);
+  }
+  selection.clear();
+  r.halves.forEach((h, k) => {
+    const b = storeMesh(bakeOne(h, { name: `${base} part ${k + 1}`, mode: 'solid', color }));
+    h.delete();
+    addObject(b);
+    selection.add(b.id);
+  });
+  for (let k = 0; k < r.pins; k++)
+    addObject(normalizeObject({ type: 'cylinder', name: `Pin ${k + 1}`, color, size: [r.pinD, r.pinD, r.pinLen], pos: [0, 0, r.pinLen / 2] }));
+  onSelectionChanged();
+  scheduleCuts();
+  updateStatus();
+  commit();
+  toast(
+    r.pins
+      ? `Cut into 2 parts, laid cut side down. Also print the ${r.pins} pins and push them into the holes to line the parts up (a drop of glue helps).`
+      : `Cut into 2 parts, laid cut side down so they print without supports.${wantPins ? ' The walls were too thin for pins, so none were added.' : ''}`
+  );
+}
+
+// ----- draw an outline and extrude it
+const drawPts = [];
+let drawObj = null;
+let drawCursor = null;
+function platePoint(e, z = 0) {
+  setRay(e);
+  const p = new THREE.Vector3();
+  if (!raycaster.ray.intersectPlane(new THREE.Plane(new THREE.Vector3(0, 0, 1), -z), p)) return null;
+  const sn = state.snap || 0;
+  if (sn) {
+    p.x = Math.round(p.x / sn) * sn;
+    p.y = Math.round(p.y / sn) * sn;
+  }
+  return p;
+}
+function toScreen(v) {
+  const p = v.clone().project(camera);
+  const r = canvas.getBoundingClientRect();
+  return [r.left + ((p.x + 1) / 2) * r.width, r.top + ((1 - p.y) / 2) * r.height];
+}
+function drawClick(e) {
+  const p = platePoint(e);
+  if (!p) return;
+  if (drawPts.length >= 3) {
+    const [fx, fy] = toScreen(drawPts[0]);
+    if (Math.hypot(fx - e.clientX, fy - e.clientY) < 12) return finishDraw();
+  }
+  const last = drawPts[drawPts.length - 1];
+  if (last && last.distanceTo(p) < 0.2) return;
+  drawPts.push(p);
+  drawPreview();
+}
+function drawHover(e) {
+  drawCursor = platePoint(e);
+  if (drawPts.length) drawPreview();
+}
+function drawPreview() {
+  if (drawObj) {
+    scene.remove(drawObj);
+    drawObj.traverse((c) => c.geometry && c.geometry.dispose());
+    drawObj = null;
+  }
+  if (!drawPts.length) return render();
+  drawObj = new THREE.Group();
+  const lift = (v) => new THREE.Vector3(v.x, v.y, 0.2);
+  const line = drawPts.map(lift);
+  if (drawCursor && state.mode === 'draw') line.push(lift(drawCursor));
+  const mat = { depthTest: false };
+  if (line.length > 1) drawObj.add(new THREE.Line(new THREE.BufferGeometry().setFromPoints(line), new THREE.LineBasicMaterial({ color: 0xff3d00, ...mat })));
+  drawObj.add(new THREE.Points(new THREE.BufferGeometry().setFromPoints(drawPts.map(lift)), new THREE.PointsMaterial({ color: 0xff3d00, size: 8, sizeAttenuation: false, ...mat })));
+  drawObj.add(new THREE.Points(new THREE.BufferGeometry().setFromPoints([lift(drawPts[0])]), new THREE.PointsMaterial({ color: 0x00c853, size: 13, sizeAttenuation: false, ...mat })));
+  drawObj.traverse((c) => (c.renderOrder = 30));
+  scene.add(drawObj);
+  render();
+}
+function clearDraw() {
+  drawPts.length = 0;
+  drawCursor = null;
+  drawPreview();
+}
+function finishDraw() {
+  if (drawPts.length < 3) return toast('Click at least 3 corners on the plate first.');
+  const xs = drawPts.map((p) => p.x);
+  const ys = drawPts.map((p) => p.y);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const w = maxX - minX;
+  const d = maxY - minY;
+  if (w < 1 || d < 1) return toast('That drawing is too thin. Spread the corners out a bit more.');
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  const pts = drawPts.map((p) => [(p.x - cx) / w, (p.y - cy) / d]);
+  state.counters.outline = (state.counters.outline || 0) + 1;
+  const o = normalizeObject({
+    type: 'outline', name: `Drawing ${state.counters.outline}`, mode: 'solid', color: COLORS[state.objects.length % COLORS.length],
+    pts, size: [round3(w), round3(d), 10], pos: [round3(cx), round3(cy), 5], rot: [0, 0, 0],
+  });
+  setToolMode('move');
+  addObject(o, { place: false });
+  selection.clear();
+  selection.add(o.id);
+  onSelectionChanged();
+  scheduleCuts();
+  commit();
+  toast('Made a shape from your drawing. Change its height on the right, or press Edit points to move the corners.');
+}
+
+// ----- edit the corners of a drawn outline
+let editId = null;
+let ptHandles = null;
+let ptDrag = null;
+function startEditPoints(o) {
+  if (o.rot.some((r) => Math.abs(r) > 0.001)) return toast('Set its rotation back to 0 first, then edit the points.');
+  if (o.locked) return notEditable();
+  setToolMode('points');
+  editId = o.id;
+  $('points-banner').hidden = false;
+  drawHandles();
+}
+function stopEditPoints() {
+  editId = null;
+  ptDrag = null;
+  orbit.enabled = true;
+  $('points-banner').hidden = true;
+  if (ptHandles) {
+    scene.remove(ptHandles);
+    ptHandles.traverse((c) => c.geometry && c.geometry.dispose());
+    ptHandles = null;
+  }
+  render();
+}
+function handleSpots(o) {
+  const z = o.pos[2] + o.size[2] / 2 + 0.1;
+  const main = o.pts.map(([x, y]) => new THREE.Vector3(o.pos[0] + x * o.size[0], o.pos[1] + y * o.size[1], z));
+  const mids = main.map((p, i) => p.clone().add(main[(i + 1) % main.length]).multiplyScalar(0.5));
+  return { main, mids, z };
+}
+function drawHandles() {
+  const o = byId(editId);
+  if (ptHandles) {
+    scene.remove(ptHandles);
+    ptHandles.traverse((c) => c.geometry && c.geometry.dispose());
+  }
+  if (!o || o.type !== 'outline') {
+    ptHandles = null;
+    if (state.mode === 'points') setToolMode('move');
+    return;
+  }
+  const { main, mids } = handleSpots(o);
+  ptHandles = new THREE.Group();
+  ptHandles.add(new THREE.Points(new THREE.BufferGeometry().setFromPoints(mids), new THREE.PointsMaterial({ color: 0xffffff, size: 8, sizeAttenuation: false, depthTest: false })));
+  ptHandles.add(new THREE.Points(new THREE.BufferGeometry().setFromPoints(main), new THREE.PointsMaterial({ color: 0xff3d00, size: 12, sizeAttenuation: false, depthTest: false })));
+  ptHandles.traverse((c) => (c.renderOrder = 30));
+  scene.add(ptHandles);
+  render();
+}
+function nearest(list, e, maxPx) {
+  let best = -1;
+  let bd = maxPx;
+  list.forEach((p, i) => {
+    const [x, y] = toScreen(p);
+    const d = Math.hypot(x - e.clientX, y - e.clientY);
+    if (d < bd) {
+      bd = d;
+      best = i;
+    }
+  });
+  return best;
+}
+function pointsDown(e) {
+  const o = byId(editId);
+  if (!o) return false;
+  const { main, mids } = handleSpots(o);
+  let i = nearest(main, e, 11);
+  if (i < 0) {
+    const m = nearest(mids, e, 9);
+    if (m < 0) return false;
+    const a = o.pts[m];
+    const b = o.pts[(m + 1) % o.pts.length];
+    o.pts.splice(m + 1, 0, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+    i = m + 1;
+  }
+  ptDrag = { i, moved: false };
+  orbit.enabled = false;
+  canvas.setPointerCapture(e.pointerId);
+  drawHandles();
+  return true;
+}
+function pointsMove(e) {
+  const o = byId(editId);
+  if (!o) return;
+  const p = platePoint(e, o.pos[2] + o.size[2] / 2);
+  if (!p) return;
+  o.pts[ptDrag.i] = [(p.x - o.pos[0]) / o.size[0], (p.y - o.pos[1]) / o.size[1]];
+  ptDrag.moved = true;
+  touch(o);
+  drawHandles();
+}
+function renormalize(o) {
+  const w = o.pts.map(([x, y]) => [o.pos[0] + x * o.size[0], o.pos[1] + y * o.size[1]]);
+  const xs = w.map((p) => p[0]);
+  const ys = w.map((p) => p[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  const sx = Math.max(0.5, maxX - minX);
+  const sy = Math.max(0.5, maxY - minY);
+  const cx = (minX + maxX) / 2;
+  const cy = (minY + maxY) / 2;
+  o.pts = w.map(([x, y]) => [round3((x - cx) / sx), round3((y - cy) / sy)]);
+  o.size[0] = round3(sx);
+  o.size[1] = round3(sy);
+  o.pos[0] = round3(cx);
+  o.pos[1] = round3(cy);
+}
+function pointsUp() {
+  const o = byId(editId);
+  ptDrag = null;
+  orbit.enabled = true;
+  if (!o) return;
+  renormalize(o);
+  touch(o);
+  drawHandles();
+  commit();
+}
+function pointsDouble(e) {
+  const o = byId(editId);
+  if (!o) return;
+  const i = nearest(handleSpots(o).main, e, 11);
+  if (i < 0) return;
+  if (o.pts.length <= 3) return toast('A shape needs at least 3 corners.');
+  o.pts.splice(i, 1);
+  renormalize(o);
+  touch(o);
+  drawHandles();
+  commit();
+}
+
+// ----- cookie cutter
+function makeCutter(o) {
+  if (o.type !== 'relief' && o.type !== 'outline') return;
+  if (o.locked) return notEditable();
+  o.cutFrom = o.type;
+  o.type = 'cutter';
+  o.size[2] = 15;
+  o.cutWall = 1;
+  o.rimWidth = 4;
+  o.rimHeight = 2;
+  o.pos[2] = 7.5;
+  o.rot = [0, 0, 0];
+  o.mode = 'solid';
+  o.name = 'Cookie cutter';
+  delete o.hollow;
+  delete o.openTop;
+  delete o.drain;
+  touch(o);
+  renderInspector();
+  commit();
+  toast('Made a cookie cutter: a thin blade with a wide rim at the bottom. Change the sizes on the right.');
 }
 
 // Left panel
@@ -1875,6 +2581,8 @@ function updateStatus() {
 
   let hint;
   if (state.mode === 'measure') hint = 'Measure: click one point on your model or the plate, then a second point. Esc stops measuring.';
+  else if (state.mode === 'draw') hint = 'Draw: click on the plate to add corners. Click the first dot (or press Enter) to finish. Backspace undoes a dot, Esc stops.';
+  else if (state.mode === 'points') hint = 'Edit points: drag a dot to move it, drag a small dot to add a corner, double-click a dot to remove it. Esc or Done when finished.';
   else if (!selection.size) hint = 'Click a shape to select it. Drag empty space to look around · scroll to zoom · right-drag to slide the view.';
   else if (selection.size > 1) hint = 'Several shapes selected: drag to move them together. Combine merges them into one piece.';
   else if (state.mode === 'move') hint = 'Drag the shape to move it · arrow keys nudge it · Shift+click adds more shapes to the selection.';
@@ -1890,10 +2598,11 @@ function updateStatus() {
   const box = new THREE.Box3();
   solids.forEach((o) => box.union(worldBox(o)));
   const sz = box.getSize(new THREE.Vector3());
-  const half = state.plate / 2 + 0.01;
   let pill;
-  if (box.min.x < -half || box.max.x > half || box.min.y < -half || box.max.y > half) {
+  if (offBed({ min: [box.min.x, box.min.y], max: [box.max.x, box.max.y] })) {
     pill = '<span class="pill warn">⚠ Sticks out past the printer bed</span>';
+  } else if (tooTall(box.max.z)) {
+    pill = '<span class="pill warn">⚠ Taller than your printer can print</span>';
   } else if (box.min.z < -0.05) {
     pill = '<span class="pill warn">⚠ Goes below the plate. Use "Drop to plate"</span>';
   } else if (box.min.z > 0.05) {
@@ -1940,10 +2649,10 @@ async function saveProject() {
   }
   const images = {};
   for (const o of state.objects)
-    if (o.type === 'relief' && o.img && !images[o.imgKey]) images[o.imgKey] = { w: o.img.w, h: o.img.h, g: toB64(o.img.gray) };
+    if (usesImage(o) && o.img && !images[o.imgKey]) images[o.imgKey] = { w: o.img.w, h: o.img.h, g: toB64(o.img.gray) };
   const data = JSON.stringify(
     {
-      app: 'novelty-editor', version: 3, images, name: state.name, plate: state.plate, objects: state.objects, meshes,
+      app: 'novelty-editor', version: 4, images, name: state.name, plate: state.plate, objects: state.objects, meshes,
       nextId: state.nextId, nextMesh: state.nextMesh, counters: state.counters,
     },
     dropMesh
@@ -2029,7 +2738,7 @@ async function importModelFile(name, bytes) {
     fitView();
     const size = [0, 1, 2].map((i) => max[i] - min[i]);
     let msg = `Imported "${label}": ${size.map((v) => v.toFixed(1)).join(' × ')} mm.`;
-    if (Math.max(size[0], size[1]) > state.plate) msg += ' That is bigger than your printer bed. Use Resize or the size boxes.';
+    if (size[0] > state.plate[0] || size[1] > state.plate[1]) msg += ' That is bigger than your printer bed. Use Resize or the size boxes.';
     else if (Math.max(...size) < 5) msg += ' That is tiny. If it should be bigger, its file may use metres or inches.';
     if (warnings[0]) msg += ' ' + warnings[0];
     toast(msg);
@@ -2047,21 +2756,21 @@ function loadProjectText(text) {
     const imgs = new Map();
     for (const [k, im] of Object.entries(d.images || {}))
       if (im && im.w > 0 && im.h > 0) imgs.set(Number(k), { w: im.w, h: im.h, gray: fromB64(im.g, Uint8Array) });
-    const allowed = new Set([...SHAPE_ORDER, 'mesh', 'relief']);
+    const allowed = new Set([...SHAPE_ORDER, ...EXTRA_TYPES]);
     const objects = [];
     let maxId = 0;
     for (const raw of d.objects) {
       if (!raw || !allowed.has(raw.type)) continue;
       if (raw.type === 'mesh' && !store.has(raw.meshKey)) continue;
-      if (raw.type === 'relief' && !(imgs.get(raw.imgKey) && imgs.get(raw.imgKey).gray.length === imgs.get(raw.imgKey).w * imgs.get(raw.imgKey).h)) continue;
+      if (usesImage(raw) && !(imgs.get(raw.imgKey) && imgs.get(raw.imgKey).gray.length === imgs.get(raw.imgKey).w * imgs.get(raw.imgKey).h)) continue;
       const o = normalizeObject(raw);
-      if (o.type === 'relief') o.img = imgs.get(raw.imgKey);
+      if (usesImage(o)) o.img = imgs.get(raw.imgKey);
       if (o.type === 'mesh') o.mesh = store.get(raw.meshKey);
       o.id = Number.isFinite(raw.id) ? raw.id : maxId + 1;
       maxId = Math.max(maxId, o.id);
       objects.push(o);
     }
-    const plate = PLATES.some((p) => p.size === d.plate) ? d.plate : state.plate;
+    const plate = normPlate(d.plate) || state.plate;
     meshStore.clear();
     for (const [k, v] of store) meshStore.set(k, v);
     imageStore.clear();
@@ -2111,13 +2820,12 @@ async function exportAs(format) {
     if (fmt.forPrinting) {
       // Check each separate piece the way a slicer would.
       const parts = res.decompose();
-      const half = state.plate / 2 + 0.01;
       let floating = 0;
       let outside = 0;
       for (const p of parts) {
         const b = p.boundingBox();
         if (b.min[2] > 0.05) floating++;
-        if (b.min[0] < -half || b.max[0] > half || b.min[1] < -half || b.max[1] > half) outside++;
+        if (offBed(b)) outside++;
         p.delete();
       }
       const problems = [];
@@ -2129,7 +2837,15 @@ async function exportAs(format) {
       }
     }
     if (format === 'stl') bytes = toSTL(res, state.name);
-    else if (format === '3mf') bytes = write3MF(toBuffers(res), state.name);
+    else if (format === '3mf') {
+      // keep colours: one piece per colour (falls back to a single piece when everything is one colour)
+      const pieces = buildColorPieces(M, objs, getRings);
+      bytes =
+        pieces.length > 1
+          ? write3MFParts(pieces.map((p) => ({ name: p.name, color: p.color, ...toBuffers(p.manifold) })), state.name)
+          : write3MFParts([{ name: state.name, color: pieces[0] ? pieces[0].color : '#808080', ...toBuffers(res) }], state.name);
+      pieces.forEach((p) => p.manifold.delete());
+    }
     else bytes = writeOBJ(toBuffers(res), state.name);
     res.delete();
   }
@@ -2147,16 +2863,56 @@ const exportSTL = () => exportAs('stl');
 // ---------------------------------------------------------------------------------------------
 // Wiring: buttons, keyboard, welcome
 // ---------------------------------------------------------------------------------------------
+function showPlateChoice() {
+  const [w, d, h] = state.plate;
+  const preset = PLATES.find((p) => p.size === w && p.size === d);
+  const custom = preset ? 'Custom size…' : `Custom: ${w} × ${d}${h ? ' × ' + h : ''} mm`;
+  $('plate').innerHTML =
+    PLATES.map((p) => `<option value="${p.size}">${p.label}</option>`).join('') + `<option value="custom">${custom}</option>`;
+  $('plate').value = preset ? String(preset.size) : 'custom';
+}
+function openBedDialog() {
+  const [w, d, h] = state.plate;
+  $('bed-w').value = w;
+  $('bed-d').value = d;
+  $('bed-h').value = h || '';
+  $('bed-dialog').hidden = false;
+  $('bed-w').focus();
+}
+function setPlate(p) {
+  state.plate = p;
+  settings.bed = p;
+  saveSettings();
+  buildPlate();
+  showPlateChoice();
+  updateStatus();
+  setCameraView('home');
+  commit();
+}
+
 function buildTopBar() {
-  $('plate').innerHTML = PLATES.map((p) => `<option value="${p.size}">${p.label}</option>`).join('');
-  $('plate').value = String(state.plate);
-  $('plate').addEventListener('change', () => {
-    state.plate = Number($('plate').value);
+  const remembered = normPlate(settings.bed);
+  if (remembered) {
+    state.plate = remembered;
     buildPlate();
-    updateStatus();
-    setCameraView('home');
-    commit();
+  }
+  showPlateChoice();
+  $('plate').addEventListener('change', () => {
+    const v = $('plate').value;
+    if (v === 'custom') return openBedDialog();
+    const p = PLATES.find((x) => String(x.size) === v);
+    setPlate([p.size, p.size, p.h]);
   });
+  $('bed-cancel').onclick = () => {
+    $('bed-dialog').hidden = true;
+    showPlateChoice();
+  };
+  $('bed-ok').onclick = () => {
+    const p = normPlate([$('bed-w').value, $('bed-d').value, $('bed-h').value || 0]);
+    if (!p) return toast('Type a width and a depth (at least 20 mm).');
+    $('bed-dialog').hidden = true;
+    setPlate(p);
+  };
   $('snap').innerHTML = SNAPS.map((s) => `<option value="${s.v}">${s.label}</option>`).join('');
   $('snap').value = String(state.snap);
   $('snap').addEventListener('change', () => {
@@ -2224,11 +2980,14 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     if (!$('whatsnew-dialog').hidden) closeWhatsNew();
     else if (!$('copies-dialog').hidden) $('copies-dialog').hidden = true;
+    else if (!$('bed-dialog').hidden) $('bed-cancel').click();
     else if (!$('check-dialog').hidden) $('check-dialog').hidden = true;
     else if (!$('settings-dialog').hidden) $('settings-dialog').hidden = true;
     else if (!$('export-dialog').hidden) $('export-dialog').hidden = true;
     else if (!$('welcome').hidden) closeWelcome();
-    else if (state.mode === 'measure') setToolMode('move');
+    else if (!$('cut-dialog').hidden) closeCut();
+    else if (state.mode === 'draw' && drawPts.length) clearDraw(true);
+    else if (state.mode === 'measure' || state.mode === 'draw' || state.mode === 'points') setToolMode('move');
     else if (overlay) clearOverlay();
     else if (selection.size) {
       selection.clear();
@@ -2250,11 +3009,17 @@ window.addEventListener('keydown', (e) => {
     onSelectionChanged();
     return;
   }
+  if (mod && e.key.toLowerCase() === 'g') { e.preventDefault(); e.shiftKey ? ungroupSelected() : groupSelected(); return; }
+  if (state.mode === 'draw') {
+    if (e.key === 'Enter') { e.preventDefault(); finishDraw(); return; }
+    if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); drawPts.pop(); drawPreview(); return; }
+  }
   if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); deleteSelected(); return; }
   if (e.key === '1') return setToolMode('move');
   if (e.key === '2') return setToolMode('scale');
   if (e.key === '3') return setToolMode('rotate');
   if (e.key === '4') return setToolMode('measure');
+  if (e.key === '5') return setToolMode('draw');
   if (e.key.toLowerCase() === 'f') return fitView();
   const step = (state.snap || 1) * (e.shiftKey ? 10 : 1);
   const arrows = { ArrowLeft: [-step, 0, 0], ArrowRight: [step, 0, 0], ArrowUp: [0, step, 0], ArrowDown: [0, -step, 0], PageUp: [0, 0, step], PageDown: [0, 0, -step] };
@@ -2371,6 +3136,18 @@ function buildSettings() {
   $('set-infill').value = settings.infill;
   $('set-minwall').value = settings.minWall;
   $('set-material').onchange = (e) => { settings.material = e.target.value; saveSettings(); };
+  $('set-fitgap').value = settings.fitGap;
+  $('set-brim').value = settings.brimWidth;
+  $('set-guides').checked = settings.snapGuides;
+  const numSet = (id, key, lo, hi, d) => ($(id).onchange = (e) => {
+    const v = Math.min(hi, Math.max(lo, parseFloat(e.target.value)));
+    settings[key] = Number.isFinite(v) ? v : d;
+    e.target.value = settings[key];
+    saveSettings();
+  });
+  numSet('set-fitgap', 'fitGap', 0.05, 1, 0.2);
+  numSet('set-brim', 'brimWidth', 1, 20, 5);
+  $('set-guides').onchange = (e) => { settings.snapGuides = e.target.checked; saveSettings(); };
   $('set-infill').onchange = (e) => {
     const v = Math.min(100, Math.max(0, parseFloat(e.target.value)));
     settings.infill = Number.isFinite(v) ? v : 15;
@@ -2513,7 +3290,7 @@ async function start() {
   const sawWhatsNew = checkWhatsNew();
   if (!welcomed && !sawWhatsNew) $('welcome').hidden = false;
   // handy for debugging and automated tests
-  window.__ne = { syncView, handleFile, loadProjectText, setToolMode, undo, redo, activeObjects, imageStore, settings, applyTheme, updateState: () => updateState, camera, state, selection, addShape, M, views, exportSTL, exportAs, importModelFile, meshStore, pivot, tc, refreshGroupPivot, applyGroupTransform, combineSelected, buildResult: () => buildResult(M, state.objects, getRings) };
+  window.__ne = { scene, setPlate, groupSelected, ungroupSelected, finishDraw, drawPts, doCut, addBrim, fitGap, makeCutter, setHollow, startEditPoints, syncView, handleFile, loadProjectText, setToolMode, undo, redo, activeObjects, imageStore, settings, applyTheme, updateState: () => updateState, camera, state, selection, addShape, M, views, exportSTL, exportAs, importModelFile, meshStore, pivot, tc, refreshGroupPivot, applyGroupTransform, combineSelected, buildResult: () => buildResult(M, state.objects, getRings) };
 }
 
 start();

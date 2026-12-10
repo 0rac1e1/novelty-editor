@@ -130,6 +130,108 @@ function buildEdged(M, o, sx, sy, sz) {
  * o: { type, size:[x,y,z], radius?, mesh?, baseSize?, text rings come from getRings(o) }
  */
 export function buildLocal(M, o, getRings) {
+  const base = buildBase(M, o, getRings);
+  return o.hollow > 0 && HOLLOW_SHAPES.includes(o.type) ? hollowOut(M, o, base, getRings) : base;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Hollow out: keep a shell with walls `o.hollow` mm thick. Optional open top and a drain hole.
+// ---------------------------------------------------------------------------------------------
+export const HOLLOW_SHAPES = [
+  'box', 'roundbox', 'cylinder', 'cone', 'sphere', 'pyramid', 'hexagon', 'heart', 'plus', 'roundstar', 'star', 'capsule', 'outline',
+];
+/** The thickest wall that still leaves a useful space inside (at least 1 mm). */
+export function maxHollow(o) {
+  const [sx, sy, sz] = o.size;
+  return Math.max(0, Math.min((sx - 1) / 2, (sy - 1) / 2, o.openTop ? sz - 1 : (sz - 1) / 2));
+}
+function hollowOut(M, o, outer, getRings) {
+  const [sx, sy, sz] = o.size;
+  const open = !!o.openTop;
+  const w = o.hollow;
+  if (!(w > 0.1) || w > maxHollow(o)) return outer; // too small to hollow with that wall: stays solid
+  const ih = open ? sz - w + 1 : sz - 2 * w;
+  const inner = { ...o, hollow: 0, size: [sx - 2 * w, sy - 2 * w, ih] };
+  if (o.type === 'roundbox') inner.radius = Math.max(0.1, (o.radius ?? 4) - w);
+  if (o.edgeStyle) inner.edgeSize = Math.max(0.05, (o.edgeSize ?? 2) - w * 0.5);
+  let cav = next(buildBase(M, inner, getRings), (m) => m.translate([0, 0, open ? (w + 1) / 2 : 0]));
+  if (o.drain) {
+    const d = Math.min(5, (sx - 2 * w) * 0.5, (sy - 2 * w) * 0.5);
+    const hole = next(M.Manifold.cylinder(w + 2, d / 2, d / 2, 24, true), (m) => m.translate([0, 0, -sz / 2 + w / 2]));
+    cav = next(cav, (m) => m.add(hole));
+    hole.delete();
+  }
+  const r = outer.subtract(cav);
+  outer.delete();
+  cav.delete();
+  return r;
+}
+
+/** Fit flat points into a sx by sy box, centred. */
+function fit2d(pts, sx, sy) {
+  const xs = pts.map((p) => p[0]);
+  const ys = pts.map((p) => p[1]);
+  const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+  return pts.map(([x, y]) => [((x - (minX + maxX) / 2) / (maxX - minX || 1)) * sx, ((y - (minY + maxY) / 2) / (maxY - minY || 1)) * sy]);
+}
+function extrudeCentered(M, polys, sz) {
+  return next(M.Manifold.extrude(polys, sz), (m) => m.translate([0, 0, -sz / 2]));
+}
+function starPts(n, inner) {
+  const pts = [];
+  for (let i = 0; i < n * 2; i++) {
+    const rr = i % 2 === 0 ? 1 : inner;
+    const a = Math.PI / 2 + (i * Math.PI) / n;
+    pts.push([rr * Math.cos(a), rr * Math.sin(a)]);
+  }
+  return pts;
+}
+export function heartPts() {
+  const pts = [];
+  for (let i = 0; i < 72; i++) {
+    const t = (i / 72) * Math.PI * 2;
+    pts.push([16 * Math.sin(t) ** 3, 13 * Math.cos(t) - 5 * Math.cos(2 * t) - 2 * Math.cos(3 * t) - Math.cos(4 * t)]);
+  }
+  return pts.reverse(); // counter-clockwise
+}
+export function gearPts(teeth) {
+  const n = Math.min(60, Math.max(6, Math.round(teeth)));
+  const tip = 1;
+  const root = 1 - Math.min(0.25, 2.4 / n);
+  const pts = [];
+  for (let i = 0; i < n; i++) {
+    const a0 = (i / n) * Math.PI * 2;
+    const st = (Math.PI * 2) / n;
+    for (const [f, r] of [[0, root], [0.2, tip], [0.5, tip], [0.7, root]]) pts.push([r * Math.cos(a0 + f * st), r * Math.sin(a0 + f * st)]);
+  }
+  return pts;
+}
+
+/** The flat shape of a picture or drawn outline, sized sx by sy, as a CrossSection. */
+function flatSection(M, o, sx, sy) {
+  if (o.cutFrom === 'relief' || o.type === 'relief') {
+    const rings = o.img ? reliefRings(o.img, { width: sx, height: sy, threshold: o.threshold ?? 128, invert: !!o.invert }) : [];
+    if (!rings.length) return null;
+    const cs = M.CrossSection.ofPolygons(rings, 'EvenOdd');
+    // keep only the outside edges (a cutter should not have blades inside every hole)
+    const outers = cs.toPolygons().filter((r) => ringArea(r) > 0);
+    cs.delete();
+    return outers.length ? M.CrossSection.ofPolygons(outers, 'Positive') : null;
+  }
+  if (!o.pts || o.pts.length < 3) return null;
+  return M.CrossSection.ofPolygons([o.pts.map(([x, y]) => [x * sx, y * sy])], 'EvenOdd');
+}
+function ringArea(r) {
+  let a = 0;
+  for (let i = 0; i < r.length; i++) {
+    const [x1, y1] = r[i];
+    const [x2, y2] = r[(i + 1) % r.length];
+    a += x1 * y2 - x2 * y1;
+  }
+  return a / 2;
+}
+
+function buildBase(M, o, getRings) {
   const { Manifold, CrossSection } = M;
   const [sx, sy, sz] = o.size.map((v) => Math.max(0.01, v));
   if (o.edgeStyle && o.edgeStyle !== 'none') {
@@ -202,6 +304,80 @@ export function buildLocal(M, o, getRings) {
       // fit the star exactly into the size box
       const fit = pts.map(([x, y]) => [((x - (minX + maxX) / 2) / (maxX - minX)) * sx, ((y - (minY + maxY) / 2) / (maxY - minY)) * sy]);
       return next(Manifold.extrude([fit], sz), (m) => m.translate([0, 0, -sz / 2]));
+    }
+    case 'heart':
+      return extrudeCentered(M, [fit2d(heartPts(), sx, sy)], sz);
+    case 'arrow': {
+      const pts = [[-1, -0.22], [0.25, -0.22], [0.25, -0.5], [1, 0], [0.25, 0.5], [0.25, 0.22], [-1, 0.22]];
+      return extrudeCentered(M, [fit2d(pts, sx, sy)], sz);
+    }
+    case 'plus': {
+      const a = 1 / 6;
+      const pts = [[-a, -0.5], [a, -0.5], [a, -a], [0.5, -a], [0.5, a], [a, a], [a, 0.5], [-a, 0.5], [-a, a], [-0.5, a], [-0.5, -a], [-a, -a]];
+      return extrudeCentered(M, [fit2d(pts, sx, sy)], sz);
+    }
+    case 'gear':
+      return extrudeCentered(M, [fit2d(gearPts(o.points ?? 12), sx, sy)], sz);
+    case 'roundstar': {
+      const n = Math.min(12, Math.max(3, Math.round(o.points ?? 5)));
+      // a fat star grown outwards with round corners, then fitted back into the size box
+      const cs = CrossSection.ofPolygons([fit2d(starPts(n, 0.55), 100, 100)]);
+      const grown = cs.offset(9, 'Round', 2, 24);
+      const bb = grown.bounds();
+      const solid = Manifold.extrude(grown, 1);
+      [cs, grown].forEach((x) => x.delete());
+      const cx = (bb.min[0] + bb.max[0]) / 2, cy = (bb.min[1] + bb.max[1]) / 2;
+      return next(next(solid, (m) => m.translate([-cx, -cy, -0.5])), (m) =>
+        m.scale([sx / (bb.max[0] - bb.min[0]), sy / (bb.max[1] - bb.min[1]), sz])
+      );
+    }
+    case 'donut': {
+      const r = Math.max(0.05, Math.min(sz / 2, Math.min(sx, sy) / 4 - 0.01));
+      const R = Math.min(sx, sy) / 2 - r;
+      const circ = CrossSection.circle(r, 32);
+      const moved = circ.translate([R, 0]);
+      const tor = Manifold.revolve(moved, SEGMENTS);
+      circ.delete();
+      moved.delete();
+      const m = Math.min(sx, sy);
+      return next(tor, (t) => t.scale([sx / m, sy / m, sz / (2 * r)]));
+    }
+    case 'capsule': {
+      const r = Math.max(0.05, Math.min(sy, sz) / 2);
+      const c = Math.max(0, sx / 2 - r);
+      const a = next(Manifold.sphere(r, SEGMENTS), (m) => m.translate([-c, 0, 0]));
+      const b = next(Manifold.sphere(r, SEGMENTS), (m) => m.translate([c, 0, 0]));
+      const h = Manifold.hull([a, b]);
+      a.delete();
+      b.delete();
+      return next(h, (m) => m.scale([1, sy / (2 * r), sz / (2 * r)]));
+    }
+    case 'outline': {
+      const cs = flatSection(M, o, sx, sy);
+      if (!cs) return Manifold.cube([0.5, 0.5, sz], true);
+      const solid = Manifold.extrude(cs, sz);
+      cs.delete();
+      return next(solid, (m) => m.translate([0, 0, -sz / 2]));
+    }
+    case 'cutter': {
+      // cookie cutter: thin blade around the shape, plus a wider flat rim at the bottom
+      const cs = flatSection(M, o, sx, sy);
+      if (!cs) return Manifold.cube([0.5, 0.5, sz], true);
+      const wall = Math.max(0.4, o.cutWall ?? 1);
+      const rimW = Math.max(0, o.rimWidth ?? 4);
+      const rimH = Math.min(sz, Math.max(0.4, o.rimHeight ?? 2));
+      const outer = cs.offset(wall, 'Round', 2, 24);
+      const blade = outer.subtract(cs);
+      let m = Manifold.extrude(blade, sz);
+      if (rimW > 0) {
+        const ro = cs.offset(wall + rimW, 'Round', 2, 24);
+        const rim = ro.subtract(cs);
+        const rm = Manifold.extrude(rim, rimH);
+        m = next(m, (x) => x.add(rm));
+        [ro, rim, rm].forEach((x) => x.delete());
+      }
+      [cs, outer, blade].forEach((x) => x.delete());
+      return next(m, (x) => x.translate([0, 0, -sz / 2]));
     }
     case 'text': {
       const groups = getRings(o); // [[ring, ring...] per glyph], rings are [[x,y]...], already centred
@@ -414,4 +590,119 @@ export function buildColoredParts(M, objects, getRings) {
   }
   if (h) h.delete();
   return parts;
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Cut in half, with optional holes for alignment pins
+// ---------------------------------------------------------------------------------------------
+const TO_Z = { x: [0, -90, 0], y: [90, 0, 0], z: [0, 0, 0] };
+
+/**
+ * Cut a world-space manifold across `axis` ('x'|'y'|'z') at world coordinate `at`.
+ * Both halves come back laid with the cut face down (ready to print), centred on the origin in X/Y and
+ * sitting on z = 0. With pins, matching holes are cut into both faces and you print loose pins.
+ * Returns { halves: [Manifold, Manifold], pins: count, pinD, pinLen } or null if the cut misses.
+ */
+export function cutInHalf(M, man, axis, at, { pins = true, pinD = 4, depth = 5, clearance = 0.15 } = {}) {
+  const { Manifold } = M;
+  const rot = TO_Z[axis];
+  let m = man.rotate(rot);
+  const [above, below] = m.splitByPlane([0, 0, 1], at);
+  const empty = above.isEmpty() || below.isEmpty();
+  let nPins = 0;
+  if (empty) {
+    [m, above, below].forEach((x) => x.delete());
+    return null;
+  }
+  let top = above;
+  let bot = below;
+  if (pins) {
+    const cs = m.slice(at);
+    const inset = cs.offset(-(pinD / 2 + 1.2), 'Round', 2, 16);
+    const polys = inset.toPolygons().filter((r) => r.length >= 3);
+    cs.delete();
+    inset.delete();
+    let spots = [];
+    if (polys.length) {
+      const big = polys.reduce((a, b) => (Math.abs(ringArea(b)) > Math.abs(ringArea(a)) ? b : a));
+      let best = [big[0], big[0]];
+      let bd = -1;
+      for (let i = 0; i < big.length; i++)
+        for (let j = i + 1; j < big.length; j++) {
+          const d = Math.hypot(big[i][0] - big[j][0], big[i][1] - big[j][1]);
+          if (d > bd) {
+            bd = d;
+            best = [big[i], big[j]];
+          }
+        }
+      spots = bd > pinD * 2.5 ? best : [big[0]];
+    }
+    if (spots.length) {
+      const r = pinD / 2 + clearance;
+      const holes = spots.map(([x, y]) => next(Manifold.cylinder(depth * 2, r, r, 24, true), (c) => c.translate([x, y, at])));
+      const hu = Manifold.union(holes);
+      holes.forEach((h) => h.delete());
+      top = next(top, (t) => t.subtract(hu));
+      bot = next(bot, (b) => b.subtract(hu));
+      hu.delete();
+      nPins = spots.length;
+    }
+  }
+  m.delete();
+  bot = next(bot, (b) => b.rotate([180, 0, 0]));
+  const place = (h) => {
+    const b = h.boundingBox();
+    return next(h, (x) => x.translate([-(b.min[0] + b.max[0]) / 2, -(b.min[1] + b.max[1]) / 2, -b.min[2]]));
+  };
+  return { halves: [place(top), place(bot)], pins: nPins, pinD, pinLen: depth * 2 - 0.6 };
+}
+
+/** A thin, wider foot around where the model touches the plate. Returns a Manifold or null. */
+export function makeBrim(M, man, { width = 5, height = 0.6 } = {}) {
+  const b = man.boundingBox();
+  const cs = man.slice(b.min[2] + 0.15);
+  if (cs.isEmpty()) {
+    cs.delete();
+    return null;
+  }
+  const grown = cs.offset(width, 'Round', 2, 32);
+  const m = M.Manifold.extrude(grown, height);
+  cs.delete();
+  grown.delete();
+  return next(m, (x) => x.translate([0, 0, b.min[2]]));
+}
+
+/**
+ * One non-overlapping piece per colour, for multicolour 3MF. Where shapes of different colours overlap, the
+ * shape added later wins (it is "on top"). Returns [{ name, color, manifold }] in first-seen colour order.
+ */
+export function buildColorPieces(M, objects, getRings) {
+  const parts = buildColoredParts(M, objects, getRings);
+  for (let i = 0; i < parts.length; i++) {
+    const later = parts.slice(i + 1).map((p) => p.manifold);
+    if (!later.length) continue;
+    const u = later.length === 1 ? later[0] : M.Manifold.union(later);
+    const cut = parts[i].manifold.subtract(u);
+    if (later.length > 1) u.delete();
+    parts[i].manifold.delete();
+    parts[i].manifold = cut;
+  }
+  const byColor = new Map();
+  for (const p of parts) {
+    if (p.manifold.isEmpty()) {
+      p.manifold.delete();
+      continue;
+    }
+    const key = p.color.toLowerCase();
+    if (!byColor.has(key)) byColor.set(key, { name: p.name, color: p.color, list: [] });
+    byColor.get(key).list.push(p.manifold);
+  }
+  const out = [];
+  for (const c of byColor.values()) {
+    const m = c.list.length === 1 ? c.list[0] : M.Manifold.union(c.list);
+    if (c.list.length > 1) c.list.forEach((x) => x.delete());
+    out.push({ name: c.name, color: c.color, manifold: m });
+  }
+  return out;
 }

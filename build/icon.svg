@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+<defs>
+ <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2f6fed"/><stop offset="1" stop-color="#7b5cff"/></linearGradient>
+ <linearGradient id="top" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#ffffff"/><stop offset="1" stop-color="#eef2ff"/></linearGradient>
+ <linearGradient id="lf" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#d7e1ff"/><stop offset="1" stop-color="#b9c8ff"/></linearGradient>
+ <linearGradient id="rf" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#a9b6ff"/><stop offset="1" stop-color="#8d98f5"/></linearGradient>
+ <radialGradient id="sh" cx=".5" cy=".5" r=".5"><stop offset="0" stop-color="#1a1660" stop-opacity=".45"/><stop offset="1" stop-color="#1a1660" stop-opacity="0"/></radialGradient>
+ <linearGradient id="gl" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#fff" stop-opacity=".18"/><stop offset=".5" stop-color="#fff" stop-opacity="0"/></linearGradient>
+</defs>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#bg)"/>
+<rect x="100" y="100" width="824" height="824" rx="185" fill="url(#gl)"/>
+<ellipse cx="512" cy="818" rx="250" ry="60" fill="url(#sh)"/>
+<polygon points="295.5,425.0 512.0,550.0 512.0,800.0 295.5,675.0" fill="url(#lf)"/>
+<polygon points="512.0,550.0 728.5,425.0 728.5,675.0 512.0,800.0" fill="url(#rf)"/>
+<line x1="295.5" y1="452.8" x2="512.0" y2="577.8" stroke="#3b4fc9" stroke-opacity=".28" stroke-width="5"/><line x1="512.0" y1="577.8" x2="728.5" y2="452.8" stroke="#2a2f8f" stroke-opacity=".35" stroke-width="5"/><line x1="295.5" y1="480.6" x2="512.0" y2="605.6" stroke="#3b4fc9" stroke-opacity=".28" stroke-width="5"/><line x1="512.0" y1="605.6" x2="728.5" y2="480.6" stroke="#2a2f8f" stroke-opacity=".35" stroke-width="5"/><line x1="295.5" y1="508.3" x2="512.0" y2="633.3" stroke="#3b4fc9" stroke-opacity=".28" stroke-width="5"/><line x1="512.0" y1="633.3" x2="728.5" y2="508.3" stroke="#2a2f8f" stroke-opacity=".35" stroke-width="5"/><line x1="295.5" y1="536.1" x2="512.0" y2="661.1" stroke="#3b4fc9" stroke-opacity=".28" stroke-width="5"/><line x1="512.0" y1="661.1" x2="728.5" y2="536.1" stroke="#2a2f8f" stroke-opacity=".35" stroke-width="5"/><line x1="295.5" y1="563.9" x2="512.0" y2="688.9" stroke="#3b4fc9" stroke-opacity=".28" stroke-width="5"/><line x1="512.0" y1="688.9" x2="728.5" y2="563.9" stroke="#2a2f8f" stroke-opacity=".35" stroke-width="5"/><line x1="295.5" y1="591.7" x2="512.0" y2="716.7" stroke="#3b4fc9" stroke-opacity=".28" stroke-width="5"/><line x1="512.0" y1="716.7" x2="728.5" y2="591.7" stroke="#2a2f8f" stroke-opacity=".35" stroke-width="5"/><line x1="295.5" y1="619.4" x2="512.0" y2="744.4" stroke="#3b4fc9" stroke-opacity=".28" stroke-width="5"/><line x1="512.0" y1="744.4" x2="728.5" y2="619.4" stroke="#2a2f8f" stroke-opacity=".35" stroke-width="5"/><line x1="295.5" y1="647.2" x2="512.0" y2="772.2" stroke="#3b4fc9" stroke-opacity=".28" stroke-width="5"/><line x1="512.0" y1="772.2" x2="728.5" y2="647.2" stroke="#2a2f8f" stroke-opacity=".35" stroke-width="5"/>
+<polygon points="512.0,300.0 728.5,425.0 512.0,550.0 295.5,425.0" fill="url(#top)"/>
+<polyline points="295.5,425.0 512.0,550.0 728.5,425.0" fill="none" stroke="#ffffff" stroke-opacity=".9" stroke-width="4" stroke-linejoin="round"/>
+<path d="M760,188 Q773.64,236.36 822,250 Q773.64,263.64 760,312 Q746.36,263.64 698,250 Q746.36,236.36 760,188Z" fill="#ffffff"/>
+<path d="M835,324 Q840.72,344.28 861,350 Q840.72,355.72 835,376 Q829.28,355.72 809,350 Q829.28,344.28 835,324Z" fill="#ffffff" fill-opacity=".85"/>
+</svg>

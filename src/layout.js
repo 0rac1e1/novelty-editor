@@ -57,3 +57,17 @@ export function gridExtent({ countX, countY, gap, size }) {
   const ny = Math.max(1, Math.round(countY));
   return [nx * size[0] + (nx - 1) * gap, ny * size[1] + (ny - 1) * gap];
 }
+
+/**
+ * Offsets (and turn angles) for copies around a circle. The original stays where it is at angle 0; the circle's
+ * centre is `radius` to its left (-X). Returns n - 1 entries { dx, dy, angle } (angle in degrees).
+ */
+export function circleOffsets({ count, radius }) {
+  const n = Math.min(72, Math.max(2, Math.round(count)));
+  const out = [];
+  for (let k = 1; k < n; k++) {
+    const a = (k / n) * Math.PI * 2;
+    out.push({ dx: radius * Math.cos(a) - radius, dy: radius * Math.sin(a), angle: (k * 360) / n });
+  }
+  return out;
+}

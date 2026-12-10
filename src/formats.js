@@ -280,6 +280,49 @@ export function writeOBJ(buffers, name) {
 }
 
 /** 3MF file (a zip). Returns Uint8Array. */
+/**
+ * 3MF with one object per colour, each with its colour stored (basematerials), so multicolour printers and
+ * slicers (Bambu Studio, PrusaSlicer, Orca) know which part is which. parts: [{ name, color, positions, indices }]
+ */
+export function write3MFParts(parts, name) {
+  const mats = parts.map((p) => `<base name="${xmlEsc(safe(p.name || 'Part'))}" displaycolor="${/^#[0-9a-f]{6}$/i.test(p.color) ? p.color.toUpperCase() : '#808080'}FF"/>`).join('');
+  const objs = [];
+  const items = [];
+  parts.forEach((p, k) => {
+    const { positions, indices } = p;
+    const v = [];
+    for (let i = 0; i < positions.length; i += 3) v.push(`<vertex x="${fmt(positions[i])}" y="${fmt(positions[i + 1])}" z="${fmt(positions[i + 2])}"/>`);
+    const t = [];
+    for (let i = 0; i < indices.length; i += 3) t.push(`<triangle v1="${indices[i]}" v2="${indices[i + 1]}" v3="${indices[i + 2]}"/>`);
+    const id = k + 2;
+    objs.push(`<object id="${id}" type="model" name="${xmlEsc(safe(p.name || 'Part'))}" pid="1" pindex="${k}"><mesh><vertices>${v.join('')}</vertices><triangles>${t.join('')}</triangles></mesh></object>`);
+    items.push(`<item objectid="${id}"/>`);
+  });
+  const model =
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">` +
+    `<metadata name="Title">${xmlEsc(safe(name))}</metadata>` +
+    `<metadata name="Application">Novelty Editor</metadata>` +
+    `<resources><basematerials id="1">${mats}</basematerials>${objs.join('')}</resources>` +
+    `<build>${items.join('')}</build></model>`;
+  return pack3MF(model);
+}
+
+function pack3MF(model) {
+  const types =
+    `<?xml version="1.0" encoding="UTF-8"?>\n<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">` +
+    `<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>` +
+    `<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/></Types>`;
+  const rels =
+    `<?xml version="1.0" encoding="UTF-8"?>\n<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">` +
+    `<Relationship Target="/3D/3dmodel.model" Id="rel0" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/></Relationships>`;
+  return zipSync({
+    '[Content_Types].xml': strToU8(types),
+    '_rels/.rels': strToU8(rels),
+    '3D/3dmodel.model': strToU8(model),
+  });
+}
+
 export function write3MF(buffers, name) {
   const { positions, indices } = buffers;
   const v = [];

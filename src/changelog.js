@@ -2,6 +2,22 @@
 // The newest entry's version must match package.json (npm test checks this).
 export const CHANGELOG = [
   {
+    version: '1.2.0',
+    date: '2026-12-10',
+    title: 'Novelty Editor 1.2: draw your own shapes, cookie cutters and more',
+    items: [
+      { title: 'Your printer bed', text: 'Pick "Custom size" in the bed list and type your printer\'s width, depth and height. Print check now warns if a model is too tall.' },
+      { title: 'Draw your own shape', text: 'Press Draw, click corners on the plate, then click the first dot to finish. Edit points lets you drag the corners later.' },
+      { title: 'Cookie cutters', text: 'Turn a drawing or a picture into a cookie cutter with a thin blade and a wide rim.' },
+      { title: 'Hollow out and cut in half', text: 'Make shapes hollow (with an open top for pots and cups), and cut big models in two with pins that line the parts up.' },
+      { title: 'Brim and fit', text: 'Add a brim so tall parts stick to the plate, and make holes or pegs a little bigger or smaller so parts slot together.' },
+      { title: 'Groups, circle copies and guide lines', text: 'Group shapes so they move together, make copies around a circle, and see guide lines when edges or centres line up.' },
+      { title: 'New shapes and examples', text: 'Heart, arrow, gear, donut, capsule, plus and soft star, and new examples: phone stand, plant pot, desk name sign and drawer label.' },
+      { title: 'Colours in 3MF', text: '3MF files now keep each colour as its own part, ready for multicolour printers.' },
+      { title: 'New icon', text: 'Novelty Editor has a new app icon.' },
+    ],
+  },
+  {
     version: '1.1.1',
     date: '2026-12-02',
     title: 'Novelty Editor now has a Mac version',
